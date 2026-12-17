@@ -222,7 +222,7 @@ static bool img_create(Img *im, int w, int h) {
 
 static void rec_log(const WCHAR *stage, HRESULT hr) {
     WCHAR line[96];
-    wsprintfW(line, L"sniplite %s (0x%08X)\n", stage, (unsigned)hr);
+    wsprintfW(line, L"zut %s (0x%08X)\n", stage, (unsigned)hr);
     OutputDebugStringW(line);
 }
 

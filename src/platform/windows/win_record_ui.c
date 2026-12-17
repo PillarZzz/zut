@@ -297,7 +297,7 @@ static bool record_begin(void) {
     if (!len || len >= MAX_PATH - 56) return false;
     RecParams *p = &g_rec.params;
     snip_record_bar_t *b = &g_rec.bar;
-    wsprintfW(p->path, L"%ssniplite-%08x-%08x.%s", folder, GetCurrentProcessId(), GetTickCount(), rec_ext());
+    wsprintfW(p->path, L"%szut-%08x-%08x.%s", folder, GetCurrentProcessId(), GetTickCount(), rec_ext());
     HANDLE file = CreateFileW(p->path, GENERIC_WRITE, 0, NULL, CREATE_NEW, FILE_ATTRIBUTE_NORMAL, NULL);
     if (file == INVALID_HANDLE_VALUE) return false;
     CloseHandle(file);
@@ -382,7 +382,7 @@ static void record_save(void) {
         DeleteFileW(temp);
     } else if (record_size(&g_rec.bar.file_bytes) && !g_rec.bar.file_bytes) {
         DeleteFileW(temp);
-        MessageBoxW(NULL, win_label(text, "Recording failed. Check the encoder or choose another format."), L"sniplite", MB_ICONERROR);
+        MessageBoxW(NULL, win_label(text, "Recording failed. Check the encoder or choose another format."), L"zut", MB_ICONERROR);
     } else if (FAILED(g_rec.result) || !record_publish(path)) {
         const char *msg = FAILED(g_rec.result) ? "Recording failed. Temporary file retained" : "Save failed. Temporary file retained";
         MessageBoxW(NULL, temp, win_label(text, msg), MB_ICONWARNING);
@@ -466,7 +466,7 @@ static void rec_action(int id) {
             if (!g_rec.delay && !SetTimer(g_rec.bar_hwnd, TIMER_RECORD, 100, NULL)) {
                 win_rec_cleanup();
                 win_label_t text;
-                MessageBoxW(NULL, win_label(text, "Recording failed. Check the encoder or choose another format."), L"sniplite", MB_ICONERROR);
+                MessageBoxW(NULL, win_label(text, "Recording failed. Check the encoder or choose another format."), L"zut", MB_ICONERROR);
                 return;
             }
             if (b->countdown && !g_rec.delay) {
@@ -484,7 +484,7 @@ static void rec_action(int id) {
             } else if (!record_begin()) {
                 win_rec_cleanup();
                 win_label_t text;
-                MessageBoxW(NULL, win_label(text, "Cannot create recording file."), L"sniplite", MB_ICONERROR);
+                MessageBoxW(NULL, win_label(text, "Cannot create recording file."), L"zut", MB_ICONERROR);
             }
             return;
         case SNIP_REC_CANCEL: win_rec_cleanup(); return;
@@ -647,22 +647,22 @@ void win_record_start(void *ctx, int32_t display_index, snip_rect_t region, bool
     if (!registered) {
         WNDCLASSEXW wc = { .cbSize=sizeof(wc), .hInstance=win->instance,
             .hCursor=LoadCursorW(NULL, IDC_ARROW), .lpfnWndProc=rec_guide_proc,
-            .lpszClassName=L"sniplite_next.rec_guide" };
+            .lpszClassName=L"zut.rec_guide" };
         RegisterClassExW(&wc);
         wc.lpfnWndProc = rec_bar_proc;
-        wc.lpszClassName = L"sniplite_next.rec_bar";
+        wc.lpszClassName = L"zut.rec_bar";
         RegisterClassExW(&wc);
         wc.lpfnWndProc = rec_popup_proc;
-        wc.lpszClassName = L"sniplite_next.rec_popup";
+        wc.lpszClassName = L"zut.rec_popup";
         RegisterClassExW(&wc);
         registered = true;
     }
     DWORD ex = WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE;
-    g_rec.guide_hwnd = CreateWindowExW(ex | WS_EX_LAYERED, L"sniplite_next.rec_guide", L"", WS_POPUP,
+    g_rec.guide_hwnd = CreateWindowExW(ex | WS_EX_LAYERED, L"zut.rec_guide", L"", WS_POPUP,
         0, 0, 1, 1, NULL, NULL, win->instance, NULL);
-    g_rec.bar_hwnd = CreateWindowExW(ex, L"sniplite_next.rec_bar", L"", WS_POPUP,
+    g_rec.bar_hwnd = CreateWindowExW(ex, L"zut.rec_bar", L"", WS_POPUP,
         0, 0, 1, 1, NULL, NULL, win->instance, NULL);
-    g_rec.popup = CreateWindowExW(ex | WS_EX_LAYERED, L"sniplite_next.rec_popup", L"", WS_POPUP,
+    g_rec.popup = CreateWindowExW(ex | WS_EX_LAYERED, L"zut.rec_popup", L"", WS_POPUP,
         0, 0, 1, 1, NULL, NULL, win->instance, NULL);
     if (!g_rec.guide_hwnd || !g_rec.bar_hwnd || !g_rec.popup) {
         win_rec_cleanup();

@@ -34,6 +34,7 @@ pub const Locale = struct {
             .pin => self.tr(.page_pin),
             .ocr => self.tr(.recognize_text),
             .ocr_copy => self.tr(.recognize_and_copy),
+            .translate => self.tr(.translate_screenshot),
             .long => self.tr(.long_screenshot_other),
             .record => self.tr(.record_screen_other),
             .gif => self.tr(.record_gif),

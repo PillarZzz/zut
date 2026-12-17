@@ -1,130 +1,127 @@
 <div align="center">
 
-<img src="pics/icon.png" width="96" alt="sniplite icon">
+<img src="pics/icon.png" width="96" alt="zut icon">
 
-# sniplite
+# zut
 
-**Ultra-light, blazing-fast screenshot and pin tool**
+**超轻量、极速响应的 Windows 截图、贴图、划词 OCR、长截图与原位翻译工具**
 
-[![English](https://img.shields.io/badge/English-1677e5?style=flat-square)](README.md) [![简体中文](https://img.shields.io/badge/%E7%AE%80%E4%BD%93%E4%B8%AD%E6%96%87-eaeef2?style=flat-square)](docs/README.zh-CN.md) [![繁體中文](https://img.shields.io/badge/%E7%B9%81%E9%AB%94%E4%B8%AD%E6%96%87-eaeef2?style=flat-square)](docs/README.zh-TW.md) [![日本語](https://img.shields.io/badge/%E6%97%A5%E6%9C%AC%E8%AA%9E-eaeef2?style=flat-square)](docs/README.ja.md) [![한국어](https://img.shields.io/badge/%ED%95%9C%EA%B5%AD%EC%96%B4-eaeef2?style=flat-square)](docs/README.ko.md) [![Français](https://img.shields.io/badge/Fran%C3%A7ais-eaeef2?style=flat-square)](docs/README.fr.md) [![Deutsch](https://img.shields.io/badge/Deutsch-eaeef2?style=flat-square)](docs/README.de.md) [![Español](https://img.shields.io/badge/Espa%C3%B1ol-eaeef2?style=flat-square)](docs/README.es.md)
+[![system](https://img.shields.io/badge/system-Windows%2010%20%2F%2011-3b82f6?style=flat-square)](#兼容性) [![arch](https://img.shields.io/badge/arch-x86__64%20(AVX2)-1677e5?style=flat-square)](#从源码构建) [![license](https://img.shields.io/badge/license-MIT-3b82f6?style=flat-square)](LICENSE)
 
-[![version](https://img.shields.io/github/v/tag/MrTangLuyao/sniplite?sort=date&label=version&style=flat-square&color=1677e5)](https://github.com/MrTangLuyao/sniplite/releases) [![system](https://img.shields.io/badge/system-Windows%2010%20%2F%2011-3b82f6?style=flat-square)](#download) [![license](https://img.shields.io/badge/license-MIT-3b82f6?style=flat-square)](LICENSE)
-
-<a href="https://trendshift.io/repositories/360581" target="_blank" rel="noopener noreferrer"><img src="https://trendshift.io/api/badge/trendshift/repositories/360581/weekly?language=Assembly" alt="Trendshift — Assembly repository of the week" width="250" height="55"></a>
-<a href="https://trendshift.io/repositories/360581" target="_blank" rel="noopener noreferrer"><img src="https://trendshift.io/api/badge/trendshift/repositories/360581/daily?language=Assembly" alt="Trendshift — Assembly repository of the day" width="250" height="55"></a>
-
-[**Download**](#download) | [Basic shortcuts](#basic-shortcuts) | [Performance](#performance)
-
-<img src="pics/demo-edit.png" alt="Select an area and draw circles, arrows, text and numbers right on it" width="66%">
-<br>
-<img src="pics/demo-select.png" alt="Before a capture, the window or control under the mouse is found for you; the magnifier shows pixels and colors" width="32.5%"> <img src="pics/demo-pin.png" alt="Pin a screenshot or text on top of the screen; the wheel zooms" width="32.5%">
-<br>
-<img src="pics/demo-ocr.png" alt="Read the text of what you select; a table keeps its columns" width="66%">
-<br>
-<img src="pics/demo-long.png" alt="Scroll a page and it is stitched into one long screenshot" width="66%">
+[**核心增强特性**](#核心增强特性) | [快捷键](#常用快捷键) | [命令行](#命令行) | [从源码构建](#从源码构建) | [致谢与协议](#致谢与许可协议)
 
 </div>
 
-## Features
+> [!NOTE]
+> `zut` 是基于开源项目 [MrTangLuyao/sniplite](https://github.com/MrTangLuyao/sniplite)（MIT）的个人增强分支。在保留原版 Zig + C11 + x86-64/AVX2 极速轻量架构（单可执行文件 `< 1 MB`、零外部运行时依赖）的同时，深度补齐了日常高频的 **贴图直接划词复制、现代应用自动滚轮长截图、原位排版截图翻译、增强型窗口/元素智能捕获、截图自动隐边对齐** 以及 **可视化工具栏「功能选择」自定义与拖拽排序**。
 
-- **Fast**: Tuned for modern x86_64 CPUs and modern Windows, making full use of both
-- **Light**: Always targets under 500 KiB for the core binary — zero extra runtimes
-- **Pin**: Pin screenshots or text on top of any window, zoom with the scroll wheel
-- **Annotate**: Arrows, shapes, text, mosaic, spotlight, magnifier, color picker
-- **Edit**: Re-edit existing annotations and reorder layers
-- **OCR**: Offline text and table recognition (optional)
-- **Long screenshot**: Auto-scrolls and stitches pages on the fly
-- **Record**: Record any region to MP4, WMV, or GIF
-- **Clean**: Free, open source, no ads, no telemetry
-- **Multilingual**: 8 built-in languages, follows Windows by default
+---
 
-> [!IMPORTANT]
-> Many interactions in this project are borrowed from Snipaste — its UX is simply too good. Huge respect to the Snipaste developer.
+## 核心增强特性
 
-## Download
+### 1. 贴图直接划词复制（PixPin 风格）
+- 贴图置顶后离线识别文字布局，鼠标移到贴图文字上光标自动切换为 `I` 型文本选择光标。
+- 直接拖拽划词高亮，按 `Ctrl+C` 即时复制选中文本，无需弹出额外 OCR 窗口。
 
-Grab the installer or portable build from [Releases](https://github.com/MrTangLuyao/sniplite/releases/latest).
+### 2. 窗口自动滚动长截图
+- 支持 `Shift+F2` 全局直接启动长截图，或 `F1` 框选区域后按 `Ctrl+L` 进入。
+- 面向 Chrome / Edge / Electron / 微信 / PDF / Office 优化的自动滚轮推进与平滑动画等待；支持中途接管手动滚轮补帧。
+- 抗噪拼接算法（SIMD 加速 + 固定页眉/页脚智能去重），避免悬浮导航栏、输入框、闪烁光标重复拼入长图。
 
-- **Standard installer**: `sniplite_win_setup_amd64.exe`
-- **Portable**: `sniplite_<version>_portable_x64.exe`
-- **Portable with OCR**: `sniplite_<version>_portable_with_OCR_x64.exe`
+### 3. 原位排版截图翻译
+- 截图框选后一键将译文直接回填在原图对应文字位置，保持原版视觉布局。
+- 结合 OCR 像素级墨迹框精修、图标/项目符号剥离、字高/笔划粗细估算（含 `Microsoft YaHei UI` 合成半粗 + `Segoe UI` 西文混排）与 3× 超采样抗锯齿渲染，兼顾深浅背景清晰度。
+- 内置多套 OpenAI 兼容 API 模板（默认支持 DeepSeek 等），可在「首选项 → 翻译」中自定义接口地址、模型与 API Key（密钥仅存于本机 `zut.ini`，不写死在代码中）。
 
-Once installed, the executable itself is identical to the portable build — sniplite tells them apart simply by checking whether a marker file (`sniplite.com`) is present.
+### 4. 更稳准的窗口与网页元素捕获
+- **UIA 优先 + 4 边实边视觉卡片补全**：保留原生窗口/子控件与语义 UIA 树捕获，同时在网页卡片、画布与贴图上补足闭合视觉矩形识别。
+- **Z 序前景遮挡防护**：自动过滤被上层窗口覆盖或横切的底层子元素，杜绝跨窗口误框与窗口半截错切，移动过程防抖不闪烁。
+- **捕获态一键直贴**：在窗口自动捕获预览状态下直接按下贴图快捷键即可一步完成捕获并贴图，无需先确认选区再贴图。
 
-Auto-update, launch at startup, and in-app OCR download are disabled in the portable build to avoid weird edge cases. Set them up manually if you need them.
+### 5. 多贴图对齐边框 + 截图自动隐藏边框
+- 当前选中贴图以清晰绿色边框高亮，其余非选中贴图保留柔和对齐边框，便于多图拼接与对齐参考。
+- 按下截图热键的瞬间，所有贴图边框自动临时隐藏，保证贴图被再次截入画面时完全干净无框线。
 
-## Compatibility
+### 6. 首选项「功能选择」与 Apple 风格拖拽排序
+- 首选项新增 **「功能选择」** 菜单页，展示与截图工具栏一致的矢量图标及复选框，可一键隐藏/显示任意标注或动作按钮。
+- 支持顶部实时工具栏预览与双列卡片流体拖拽自定义排序（弹簧物理插值 + 柔和浮起阴影），配置自动持久化至 `zut.ini`。
 
-- **OS**: Windows 10 2004+
-- **Architecture**: x86-64 (amd64) only
-- **Display**: Multi-monitor, mixed-DPI scaling, and HDR
-- **Dependencies**: Zero extra runtimes
-- **Limitations**: Records one monitor at a time; DRM-protected content is not supported
+### 继承自 sniplite 的全部核心能力
+- **极速轻量**：纯原生 Windows API + Zig / C11 / AVX2，低内存占用、瞬时唤醒，支持多屏、混合 DPI 与 HDR。
+- **完整标注与再编辑**：矩形、椭圆、箭头、画笔、序号、马赛克、高亮、聚光灯、文字、取色器，支持二次编辑与图层排序。
+- **离线 OCR**：可选离线 PP-OCRv6 文字与表格识别模块。
+- **区域录屏**：支持录制成 MP4 / WMV / GIF。
 
-## Basic shortcuts
+---
 
-| Key | Action |
+## 兼容性
+
+- **操作系统**：Windows 10 2004+ / Windows 11
+- **架构**：x86-64（amd64）
+- **显示支持**：多显示器、混合 DPI 缩放、HDR
+- **依赖**：核心程序零第三方运行时依赖（可选离线 OCR 模块使用 ONNX Runtime + PP-OCRv6）
+
+---
+
+## 常用快捷键
+
+| 快捷键 | 功能 |
 | --- | --- |
-| `F1` | Capture |
-| `F3` | Pin clipboard image or text |
-| `Shift+F3` | Hide / show all pins |
-| `F4` | Capture & OCR (requires OCR module) |
-| `Enter` | Copy capture |
-| `Ctrl+S` | Save capture |
-| `Ctrl+T` / `Middle click` | Pin directly |
-| `Ctrl+L` | Long screenshot |
-| `Ctrl+Shift+R` | Record screen (MP4 / WMV / GIF) |
-| `Esc` | Cancel |
+| `F1` | 截图（智能捕获窗口/元素，捕获态可直接按贴图键直贴） |
+| `Shift+F2` | 窗口自动滚动长截图 |
+| `F3` | 将剪贴板图片或文字贴图置顶 |
+| `Shift+F3` | 隐藏 / 显示全部贴图 |
+| `F4` | 截图并 OCR 识别 |
+| `Enter` | 复制选区 |
+| `Ctrl+S` | 保存选区 |
+| `Ctrl+T` / 鼠标中键 | 直接贴图 |
+| `Ctrl+L` | 选区后启动长截图 |
+| `Ctrl+Shift+R` | 区域录屏（MP4 / WMV / GIF） |
+| `Esc` | 取消当前操作 |
 
-Right-click the tray icon → **Settings** for more shortcuts and options. Most shortcuts can be remapped.
+右键点击托盘图标 → **首选项** 可自定义快捷键、截图工具栏「功能选择」与排序、翻译 API 配置、OCR 与录屏参数。
 
-<img src="pics/ui/en.png" alt="sniplite Settings" width="66%">
+---
 
-## Command line
+## 命令行
 
-Works from terminals or scripts in both installed and portable builds. Run `sniplite help` for usage.
+安装版与便携版均支持命令行调用（通过 `zut.com` 包装器在终端中同步输出结果）：
 
-| Command | Action |
+| 命令 | 说明 |
 | --- | --- |
-| `sniplite capture` | Interactive capture (same as `F1`) |
-| `sniplite capture --full --out a.png` | Headless full-screen capture to file |
-| `sniplite capture --rect 0,0,800,600` | Headless region capture to clipboard |
-| `sniplite capture --wait --once` | Wait until done; quit afterwards if not already running |
-| `sniplite pin [image]` | Pin an image (or clipboard if omitted) |
-| `sniplite pick` | Open color picker |
-| `sniplite ocr [--copy]` | Select area for OCR (`--copy` copies right away) |
-| `sniplite settings [page]` | Open Settings (`ocr`, `hotkeys`, `record`, etc.) |
-| `sniplite update [--install]` | Check for updates (`--install` updates automatically) |
-| `sniplite status` / `quit` / `version` | Status / quit / version |
+| `zut capture` | 交互式截图（同 `F1`） |
+| `zut capture --full --out a.png` | 无界面全屏截图并保存 |
+| `zut capture --rect 0,0,800,600` | 无界面指定区域截图至剪贴板 |
+| `zut pin [image]` | 贴图（省略路径则读取剪贴板） |
+| `zut pick` | 打开取色器 |
+| `zut ocr [--copy]` | 选区 OCR（`--copy` 直接复制结果） |
+| `zut settings [page]` | 打开首选项指定页 |
+| `zut status` / `quit` / `version` | 查看后台状态 / 退出 / 版本信息 |
 
-<sub>CLI support will keep expanding in future releases.</sub>
+---
 
-- **Mix outputs**: `capture` lets you combine `--out <file|dir>`, `--clip`, and `--pin`
-- **Script-friendly**: Supports `--json` output and standard exit codes (`0` ok, `6` cancelled, etc.)
-- **One-off switch**: `sniplite start --gdi` for low-memory capture; `--dxgi` to switch back to fast mode
+## 从源码构建
 
-## Performance
+环境要求：
+- **Zig**（推荐 0.17+，自带 C/C++ 工具链与 Windows SDK 头文件）
 
-| Tool | Download | Idle memory | Hotkey to ready |
-| --- | --- | --- | --- |
-| **sniplite** | 0.4 MB | 11 MB | 12 ms |
-| Snipaste 2.11.3 | 19 MB | 50 MB | 121 ms |
-| PixPin 3.6.6 | 66 MB | 31 MB | 142 ms |
-| Greenshot 1.3.328 | 4 MB | 16 MB | 252 ms |
-| Flameshot 15.0.0 | 18 MB | 6 MB | N/A |
-| ShareX 22.4.0 | 139 MB | 58 MB | N/A |
+构建步骤：
 
-<sub>Casual benchmark — for reference only.</sub>
+```powershell
+git clone https://github.com/PillarZzz/zut.git
+cd zut
+zig build -Doptimize=ReleaseFast
+```
 
-## Build
+编译产物位于 `zig-out/bin/zut.exe`。如需终端命令行支持，可将同目录构建的 `zut.com` 与 `zut.exe` 放在同一安装目录下；离线 OCR 模块放在程序目录的 `ocr/` 文件夹内即可自动加载。
 
-Install [w64devkit](https://github.com/skeeto/w64devkit) (or MinGW-w64) and [NSIS 3 Unicode](https://nsis.sourceforge.io/), add them to `PATH`, and run `build.bat`.
+---
 
-## License
+## 致谢与许可协议
 
-Open source under the [MIT](LICENSE) License.
-
-The core binary only uses Windows system libraries. The optional offline OCR module includes:
-
-- [ONNX Runtime](https://github.com/microsoft/onnxruntime) (MIT) and the [VC++ runtime](https://learn.microsoft.com/cpp/windows/redistributing-visual-cpp-files)
-- [PaddleOCR](https://github.com/PaddlePaddle/PaddleOCR) PP-OCRv6 models (Apache 2.0), ONNX conversion from [RapidOCR](https://github.com/RapidAI/RapidOCR)
+- 本项目基于 [MrTangLuyao/sniplite](https://github.com/MrTangLuyao/sniplite)（MIT License）二次开发，特此致谢原作者。
+- 部分交互体验致敬 **Snipaste** 与 **PixPin**。
+- 本仓库继续以 [MIT](LICENSE) 协议开源。
+- 可选离线 OCR 模块包含：
+  - [ONNX Runtime](https://github.com/microsoft/onnxruntime)（MIT）与 [VC++ Runtime](https://learn.microsoft.com/cpp/windows/redistributing-visual-cpp-files)
+  - [PaddleOCR](https://github.com/PaddlePaddle/PaddleOCR) PP-OCRv6 模型（Apache 2.0），ONNX 转换来自 [RapidOCR](https://github.com/RapidAI/RapidOCR)

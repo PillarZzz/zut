@@ -221,8 +221,8 @@ static void capture_end(void *ctx) {
  * a shortcut or a Run value belonging to another copy of sniplite. */
 static bool startup_link(WCHAR *file) {
     if (FAILED(SHGetFolderPathW(NULL, CSIDL_STARTUP, NULL, SHGFP_TYPE_CURRENT, file)) ||
-        (size_t)lstrlenW(file) + ARRAYSIZE(L"\\sniplite.lnk") > MAX_PATH) return false;
-    lstrcatW(file, L"\\sniplite.lnk");
+        (size_t)lstrlenW(file) + ARRAYSIZE(L"\\zut.lnk") > MAX_PATH) return false;
+    lstrcatW(file, L"\\zut.lnk");
     return true;
 }
 
@@ -256,7 +256,7 @@ static bool our_shortcut(const WCHAR *file, const WCHAR *app) {
 /* A negative request only queries the OS, including a pre-release Run entry. */
 static bool autostart(int request) {
     const WCHAR *path = L"Software\\Microsoft\\Windows\\CurrentVersion\\Run";
-    const WCHAR *keys[] = {L"sniplite", L"sniplite-next"};
+    const WCHAR *keys[] = {L"zut", L"sniplite", L"sniplite-next"};
     WCHAR link[MAX_PATH], command[MAX_PATH + 20] = L"\"", actual[MAX_PATH + 20];
     DWORD n = GetModuleFileNameW(NULL, command + 1, MAX_PATH);
     if (!n || n >= MAX_PATH) return false;
@@ -343,7 +343,7 @@ static bool win_quick_save(bool window_only) {
 
 enum {
     TM_CAPTURE = 1, TM_PREFS, TM_QUIT, TM_PICKER, TM_PIN, TM_TOGGLE, TM_RECORD,
-    TM_PAUSE, TM_STOP, TM_CLOSE_PINS, TM_GIF, TM_KEYS, TM_DISABLE
+    TM_PAUSE, TM_STOP, TM_CLOSE_PINS, TM_GIF, TM_KEYS, TM_DISABLE, TM_LONG, TM_TRANSLATE
 };
 
 #define TIMER_MENU_CAPTURE 1
@@ -378,6 +378,8 @@ static void tray_menu(HWND hwnd) {
     win_label_t text;
     int rec = win_record_state();
     tray_item(menu, TM_CAPTURE, win_label(text, "Capture"), SNIP_HOTKEY_CAPTURE, true);
+    tray_item(menu, TM_LONG, win_label(text, "Long Screenshot"), SNIP_HOTKEY_LONG, !win_long_active());
+    tray_item(menu, TM_TRANSLATE, win_label(text, "Translate Screenshot"), SNIP_HOTKEY_TRANSLATE, snip_core_settings().ocr_enabled);
     tray_item(menu, TM_PIN, win_label(text, "Pin Clipboard"), SNIP_HOTKEY_PIN, true);
     tray_item(menu, TM_PICKER, win_label(text, "Color Picker"), SNIP_HOTKEY_PICKER, true);
     tray_item(menu, TM_GIF, win_label(text, "Record GIF"), -1, !rec);
@@ -408,6 +410,11 @@ static void tray_menu(HWND hwnd) {
     DestroyMenu(menu);
     switch (cmd) {
         case TM_CAPTURE: SetTimer(hwnd, TIMER_MENU_CAPTURE, 200, NULL); break;
+        case TM_LONG: if (!win_long_active()) snip_core_on_action(SNIP_ACTION_LONG_CAPTURE); break;
+        case TM_TRANSLATE:
+            win_ocr_prepare(&g_win_ctx);
+            snip_core_on_action(SNIP_ACTION_TRANSLATE);
+            break;
         case TM_PIN: if (!win_pin_clipboard(&g_win_ctx)) MessageBeep(MB_ICONWARNING); break;
         case TM_PICKER: snip_core_on_action(SNIP_ACTION_COLOR_PICK); break;
         case TM_GIF: if (!win_record_state()) snip_core_capture_gif(); break;
@@ -476,6 +483,14 @@ static LRESULT CALLBACK daemon_wnd_proc(HWND hwnd, UINT msg, WPARAM wparam, LPAR
         win_ocr_complete(&g_win_ctx);
         return 0;
     }
+    if (msg == WM_TRANSLATE_EVENT) {
+        win_pin_handle_translate_event(&g_win_ctx, (win_tr_event_t *)lparam);
+        return 0;
+    }
+    if (msg == WM_TRANSLATE_TEST) {
+        win_translate_handle_test_event(&g_win_ctx, (win_tr_event_t *)lparam);
+        return 0;
+    }
     if ((msg == WM_TIMER && wparam == TIMER_MENU_CAPTURE) || (msg == WM_TRAY_ICON && lparam == WM_LBUTTONUP)) {
         KillTimer(hwnd, TIMER_MENU_CAPTURE);
         if (!snip_core_is_capturing()) snip_core_on_action(SNIP_ACTION_CAPTURE);
@@ -492,7 +507,7 @@ static LRESULT CALLBACK daemon_wnd_proc(HWND hwnd, UINT msg, WPARAM wparam, LPAR
         uint32_t slot = (uint32_t)wparam - 1;
         if (!g_registered[slot].key || win_pin_hotkey(&g_win_ctx, g_registered[slot])) return 0;
         if (slot != SNIP_HOTKEY_RECORD || !win_record_state()) snip_core_on_hotkey(slot);
-        if (slot == SNIP_HOTKEY_OCR || slot == SNIP_HOTKEY_OCR_COPY) win_ocr_prepare(&g_win_ctx);
+        if (slot == SNIP_HOTKEY_OCR || slot == SNIP_HOTKEY_OCR_COPY || slot == SNIP_HOTKEY_TRANSLATE) win_ocr_prepare(&g_win_ctx);
         if (slot == SNIP_HOTKEY_PIN) win_pin_clipboard(&g_win_ctx);
         else if (slot == SNIP_HOTKEY_QUICK || slot == SNIP_HOTKEY_WINDOW) win_quick_save(slot == SNIP_HOTKEY_WINDOW);
         return 0;
@@ -515,9 +530,9 @@ int WINAPI WinMain(HINSTANCE instance, HINSTANCE prev, LPSTR cmdline, int show) 
     int rc = command ? win_cli_parse() : -1;
     if (rc >= 0) return rc;
     SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
-    HANDLE single_mutex = CreateMutexW(NULL, TRUE, L"Local\\sniplite-next.daemon");
+    HANDLE single_mutex = CreateMutexW(NULL, TRUE, L"Local\\zut.daemon");
     if (single_mutex != NULL && GetLastError() == ERROR_ALREADY_EXISTS) {
-        HWND daemon = FindWindowExW(HWND_MESSAGE, NULL, L"sniplite_next.daemon", NULL);
+        HWND daemon = FindWindowExW(HWND_MESSAGE, NULL, L"zut.daemon", NULL);
         if (command) rc = win_cli_forward(daemon);
         else if (!login && daemon) PostMessageW(daemon, WM_OPEN_PREFERENCES, 0, 0);
         CloseHandle(single_mutex);
@@ -539,11 +554,11 @@ int WINAPI WinMain(HINSTANCE instance, HINSTANCE prev, LPSTR cmdline, int show) 
     wc.cbSize = sizeof(wc);
     wc.lpfnWndProc = daemon_wnd_proc;
     wc.hInstance = instance;
-    wc.lpszClassName = L"sniplite_next.daemon";
+    wc.lpszClassName = L"zut.daemon";
     RegisterClassExW(&wc);
 
     g_win_ctx.daemon_hwnd = CreateWindowExW(
-        0, wc.lpszClassName, L"sniplite", 0,
+        0, wc.lpszClassName, L"zut", 0,
         0, 0, 0, 0, HWND_MESSAGE, NULL, instance, NULL);
 
     snip_platform_t plat;
@@ -584,6 +599,7 @@ int WINAPI WinMain(HINSTANCE instance, HINSTANCE prev, LPSTR cmdline, int show) 
     plat.hdr_output = win_hdr_output;
     plat.picker_sample = win_picker_sample;
     plat.tooltip_timer = win_tooltip_timer;
+    plat.translate_pin = win_pin_translate_create;
 
     if (!snip_core_init(&plat)) {
         return 1;
@@ -604,7 +620,7 @@ int WINAPI WinMain(HINSTANCE instance, HINSTANCE prev, LPSTR cmdline, int show) 
     g_tray.hIcon = LoadImageW(g_win_ctx.instance, MAKEINTRESOURCEW(1), IMAGE_ICON, icon_size, icon_size, LR_SHARED);
     if (!g_tray.hIcon) g_tray.hIcon = LoadIconW(NULL, IDI_APPLICATION);
     g_tray.uCallbackMessage = WM_TRAY_ICON;
-    lstrcpynW(g_tray.szTip, L"sniplite", 64);
+    lstrcpynW(g_tray.szTip, L"zut", 64);
     snip_settings_t prefs = snip_core_settings();
     g_autostart = autostart(-1);
     snip_core_sync_autostart(g_autostart);

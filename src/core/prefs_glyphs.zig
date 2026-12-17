@@ -24,6 +24,7 @@ pub const NavGlyph = enum(u8) {
     update = 8,
     about = 9,
     help = 10,
+    toolbar = 11,
 };
 
 // Blend color a toward color b by alpha in 0..255 (exact match to preferences_style.inc tone()).
@@ -50,6 +51,89 @@ inline fn sdf_round_rect(px: f32, py: f32, box: Rect, rad: f32) f32 {
     const dx = @max(@abs(px - cx) - hw, 0.0);
     const dy = @max(@abs(py - cy) - hh, 0.0);
     return @sqrt(dx * dx + dy * dy) - rad;
+}
+
+// Draw an anti-aliased rounded rectangle border using exact SDF coverage.
+pub fn draw_rounded_outline(
+    surf: *const draw.Surface,
+    box: Rect,
+    corner_radius: f32,
+    thickness: f32,
+    color_rgb: u32,
+    alpha: u8,
+) void {
+    if (alpha == 0 or thickness <= 0.0) return;
+    const outer = box.intersect(surf.clip);
+    if (outer.is_empty()) return;
+    const span_w: usize = @min(@as(usize, @intCast(outer.right - outer.left)), 4096);
+    var cov_buf: [4096]u8 = undefined;
+    const rad = @min(corner_radius, @as(f32, @floatFromInt(@min(box.width(), box.height()))) * 0.5);
+
+    var y: i32 = outer.top;
+    while (y < outer.bottom) : (y += 1) {
+        const py = @as(f32, @floatFromInt(y)) + 0.5;
+        for (0..span_w) |i| {
+            const px = @as(f32, @floatFromInt(outer.left + @as(i32, @intCast(i)))) + 0.5;
+            const d = sdf_round_rect(px, py, box, rad);
+            if (d > 0.75 or d < -(thickness + 0.75)) {
+                cov_buf[i] = 0;
+                continue;
+            }
+            const cov_out = std.math.clamp(0.5 - d, 0.0, 1.0);
+            const cov_in = std.math.clamp(d + thickness + 0.5, 0.0, 1.0);
+            cov_buf[i] = @intFromFloat(@round(cov_out * cov_in * 255.0));
+        }
+        pixel.blend_mask_span(surf.pixel_ptr(outer.left, y), &cov_buf, span_w, color_rgb, alpha);
+    }
+}
+
+// Draw a soft cubic-falloff ambient drop shadow beneath an elevated rounded card.
+pub fn draw_soft_shadow(
+    surf: *const draw.Surface,
+    box: Rect,
+    corner_radius: f32,
+    spread: f32,
+    offset_y: f32,
+    max_alpha: u8,
+) void {
+    if (max_alpha == 0 or spread <= 0.5) return;
+    const pad: i32 = @intFromFloat(@ceil(spread));
+    const oy_i: i32 = @intFromFloat(@round(offset_y));
+    const shifted = Rect{
+        .left = box.left,
+        .top = box.top + oy_i,
+        .right = box.right,
+        .bottom = box.bottom + oy_i,
+    };
+    const bounds = (Rect{
+        .left = shifted.left - pad,
+        .top = shifted.top - pad,
+        .right = shifted.right + pad,
+        .bottom = shifted.bottom + pad,
+    }).intersect(surf.clip);
+    if (bounds.is_empty()) return;
+
+    const span_w: usize = @min(@as(usize, @intCast(bounds.right - bounds.left)), 4096);
+    var cov_buf: [4096]u8 = undefined;
+    const rad = @min(corner_radius, @as(f32, @floatFromInt(@min(shifted.width(), shifted.height()))) * 0.5);
+
+    var y: i32 = bounds.top;
+    while (y < bounds.bottom) : (y += 1) {
+        const py = @as(f32, @floatFromInt(y)) + 0.5;
+        for (0..span_w) |i| {
+            const px = @as(f32, @floatFromInt(bounds.left + @as(i32, @intCast(i)))) + 0.5;
+            const d = sdf_round_rect(px, py, shifted, rad);
+            if (d >= spread) {
+                cov_buf[i] = 0;
+            } else if (d <= 0.0) {
+                cov_buf[i] = 255;
+            } else {
+                const t = 1.0 - (d / spread);
+                cov_buf[i] = @intFromFloat(@round(t * t * t * 255.0));
+            }
+        }
+        pixel.blend_mask_span(surf.pixel_ptr(bounds.left, y), &cov_buf, span_w, 0x000000, max_alpha);
+    }
 }
 
 // Draw an anti-aliased clipped ink ripple circle inside a rounded button box (ripple.c).
@@ -354,6 +438,13 @@ pub fn draw_nav_glyph(surf: *const draw.Surface, glyph: NavGlyph, box: Rect, col
             draw_gbezier(surf, ox, oy, u, sw, 12.2, 7.0, 14.4, 7.0, 15.5, 8.2, 15.5, 9.8, color_rgb);
             draw_gbezier(surf, ox, oy, u, sw, 15.5, 9.8, 15.5, 11.9, 12.1, 12.4, 12.1, 14.6, color_rgb);
             draw_gpoly(surf, ox, oy, u, sw, &.{ 12.1, 17.0, 12.1, 17.3 }, color_rgb);
+        },
+        .toolbar => {
+            // Crisp 2x2 rounded module tiles matching macOS Control Center / feature selection.
+            draw_ground_outline(surf, ox, oy, u, sw, 3.2, 3.2, 10.5, 10.5, 1.8, color_rgb);
+            draw_ground_outline(surf, ox, oy, u, sw, 13.5, 3.2, 20.8, 10.5, 1.8, color_rgb);
+            draw_ground_outline(surf, ox, oy, u, sw, 3.2, 13.5, 10.5, 20.8, 1.8, color_rgb);
+            draw_ground_outline(surf, ox, oy, u, sw, 13.5, 13.5, 20.8, 20.8, 1.8, color_rgb);
         },
     }
 }

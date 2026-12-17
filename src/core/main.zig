@@ -279,6 +279,10 @@ pub export fn snip_core_on_action(action: types.Action) callconv(.c) void {
         .long_capture => {
             if (state.session.begin(false, false, false)) state.session.pending_action = .long;
         },
+        .translate => {
+            if (!state.cfg.ocr_enabled) return;
+            if (state.session.begin(false, false, false)) state.session.pending_action = .translate;
+        },
         .pin_clipboard => {},
     }
 }
@@ -648,6 +652,84 @@ pub export fn snip_core_prefs_apps_rect() callconv(.c) types.Rect {
     return state.prefs.apps_rect;
 }
 
+const NativeTranslateConfig = extern struct {
+    preset: i32,
+    target_lang: i32,
+    url: [*:0]const u8,
+    model: [*:0]const u8,
+    api_key: [*:0]const u8,
+};
+
+pub export fn snip_core_translate_config() callconv(.c) NativeTranslateConfig {
+    const state = &(core_state orelse return .{
+        .preset = 0,
+        .target_lang = 0,
+        .url = "",
+        .model = "",
+        .api_key = "",
+    });
+    return .{
+        .preset = state.cfg.translate_preset,
+        .target_lang = state.cfg.translate_lang,
+        .url = @ptrCast(&state.cfg.translate_url),
+        .model = @ptrCast(&state.cfg.translate_model),
+        .api_key = @ptrCast(&state.cfg.translate_key),
+    };
+}
+
+pub export fn snip_core_set_translate_fields(
+    url: ?[*:0]const u8,
+    model: ?[*:0]const u8,
+    api_key: ?[*:0]const u8,
+) callconv(.c) bool {
+    const state = &(core_state orelse return false);
+    const u_str = std.mem.trim(u8, std.mem.span(url orelse return false), " \t");
+    const m_str = std.mem.trim(u8, std.mem.span(model orelse return false), " \t");
+    const k_str = std.mem.trim(u8, std.mem.span(api_key orelse return false), " \t");
+    const prev_url = state.cfg.translate_url;
+    const prev_model = state.cfg.translate_model;
+    const prev_key = state.cfg.translate_key;
+    const prev_preset = state.cfg.translate_preset;
+    if (!config.Config.set_text_slice(&state.cfg.translate_url, u_str) or
+        !config.Config.set_text_slice(&state.cfg.translate_model, m_str) or
+        !config.Config.set_text_slice(&state.cfg.translate_key, k_str))
+    {
+        state.cfg.translate_url = prev_url;
+        state.cfg.translate_model = prev_model;
+        state.cfg.translate_key = prev_key;
+        return false;
+    }
+    var matched_preset: i32 = @intCast(config.TRANSLATE_PRESETS.len - 1);
+    for (config.TRANSLATE_PRESETS[0 .. config.TRANSLATE_PRESETS.len - 1], 0..) |p, i| {
+        if (std.ascii.eqlIgnoreCase(p.url, u_str) and std.ascii.eqlIgnoreCase(p.model, m_str)) {
+            matched_preset = @intCast(i);
+            break;
+        }
+    }
+    state.cfg.translate_preset = matched_preset;
+    if (!save_config_file(state)) {
+        state.cfg.translate_url = prev_url;
+        state.cfg.translate_model = prev_model;
+        state.cfg.translate_key = prev_key;
+        state.cfg.translate_preset = prev_preset;
+        return false;
+    }
+    state.baseline = state.cfg;
+    state.session.stream.push(.{ .kind = .preference });
+    return true;
+}
+
+pub export fn snip_core_prefs_translate_rect(index: i32) callconv(.c) types.Rect {
+    const state = &(core_state orelse return .{});
+    if (index < 0 or index >= 3) return .{};
+    return state.prefs.tr_rects[@intCast(index)];
+}
+
+pub export fn snip_core_prefs_popup_open() callconv(.c) bool {
+    const state = &(core_state orelse return false);
+    return state.prefs.open_combo_id != .none;
+}
+
 pub export fn snip_core_last_dir() callconv(.c) [*:0]const u8 {
     const state = &(core_state orelse return "");
     return @ptrCast(&state.cfg.last_dir);
@@ -689,7 +771,7 @@ pub export fn snip_core_file_stem(date: *const [6]u16, out: [*]u8, capacity: usi
 pub export fn snip_core_hotkey(slot: u32) callconv(.c) config.Hotkey {
     const state = &(core_state orelse return .{});
     if (slot >= config.HOTKEY_COUNT or state.prefs.recording_hk_slot >= 0 or state.session.is_active()) return .{};
-    if ((slot == 7 or slot == 8) and (!state.cfg.ocr_enabled or state.platform.ocr_recognize_async == null)) return .{};
+    if ((slot == 7 or slot == 8 or slot == 11) and (!state.cfg.ocr_enabled or state.platform.ocr_recognize_async == null)) return .{};
     return config.Hotkey.parse(state.cfg.hotkey_slice(slot)) orelse .{};
 }
 
@@ -711,6 +793,7 @@ pub export fn snip_core_on_hotkey(slot: u32) callconv(.c) void {
         .ocr => snip_core_on_action(.ocr_show),
         .ocr_copy => snip_core_on_action(.ocr_copy),
         .long_shot => snip_core_on_action(.long_capture),
+        .translate => snip_core_on_action(.translate),
     }
 }
 
@@ -884,7 +967,7 @@ fn export_stitch(state: *CoreState, st: *const stitcher.Stitcher, output_mode: i
         },
         1 => {
             if (state.platform.image_save_dialog) |f| {
-                return f(state.platform.context, "sniplite-long", px.ptr, w, h, w);
+                return f(state.platform.context, "zut-long", px.ptr, w, h, w);
             }
         },
         2 => {
@@ -956,9 +1039,13 @@ pub export fn snip_core_prefs_hover(x: i32, y: i32) callconv(.c) bool {
     const help = ui.hovered_help_idx;
     const row = ui.hovered_combo_row;
     const scroll = ui.scroll_y;
+    const tb_slot = ui.tb_drag.hovered_slot;
+    const tb_chk = ui.tb_drag.hovered_on_check;
+    const tb_grip = ui.tb_drag.hovered_on_grip;
     var changed = false;
     _ = ui.on_mouse(&state.cfg, .move, x, y, 0, 0, &changed);
-    return id != ui.hovered_id or help != ui.hovered_help_idx or row != ui.hovered_combo_row or scroll != ui.scroll_y;
+    return id != ui.hovered_id or help != ui.hovered_help_idx or row != ui.hovered_combo_row or scroll != ui.scroll_y or
+        tb_slot != ui.tb_drag.hovered_slot or tb_chk != ui.tb_drag.hovered_on_check or tb_grip != ui.tb_drag.hovered_on_grip;
 }
 
 pub export fn snip_core_prefs_set_click_support(supported: bool) callconv(.c) void {

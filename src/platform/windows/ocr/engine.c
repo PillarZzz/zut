@@ -194,7 +194,7 @@ bool ocr_load(const WCHAR *dir, int threads)
     int det_threads = MINI(cores, 6), rec_threads = MINI(cores, 4);
     G.workers = MINI(MINI(cores, 6), REC_WORKERS);
     OrtSessionOptions *det = NULL, *rec = NULL;
-    if (!G.env && !ok(G.o.CreateEnv(ORT_LOG_WARNING + 1, "sniplite", &G.env)))
+    if (!G.env && !ok(G.o.CreateEnv(ORT_LOG_WARNING + 1, "zut", &G.env)))
         return false;
     if (!G.alloc && !ok(G.o.GetAllocatorWithDefaultOptions(&G.alloc)))
         return false;
@@ -650,6 +650,7 @@ typedef struct {
     int *map;     /* resize_map's two arrays */
     int mapcap;
     Str chars;    /* the text of the lines this thread read */
+    Spans spans;  /* parallel per-WCHAR pixel intervals along the line axis */
 } Scratch;
 
 /* One line of the picture as the recognizer's input: its box scaled to REC_H high and
@@ -714,11 +715,14 @@ static bool add_utf8(Str *s, const char *u, int len)
 }
 
 /* The recognizer's answer for one line (T steps of C probabilities) as text: the best
- * character of every step, without repeats and blanks. The score is the mean
- * probability of the characters kept, 0 when there are none. */
-static bool decode(const float *p, int T, int C, Str *s, float *score)
+ * character of every step, without repeats and blanks. Also projects each character's
+ * CTC timestep span back onto [origin, origin + extent] so interactive text selection
+ * aligns with proportional glyphs. */
+static bool decode(const float *p, int T, int C, Str *s, Spans *spans,
+                   int origin, int extent, float real_steps, float *score)
 {
     int last = 0, kept = 0;
+    int start = s->n, last_start = -1, last_count = 0;
     float sum = 0, one = 0;
     for (int i = 0; i < C; i++)
         one += p[i];
@@ -727,17 +731,80 @@ static bool decode(const float *p, int T, int C, Str *s, float *score)
         float best;
         int at = argmax(p, C, probabilities, &best);
         if (at && at != last) { /* 0 is the blank */
+            int before = s->n;
             bool added = at <= G.ndict
                              ? add_utf8(s, G.dict + G.dict_at[at - 1], G.dict_at[at] - G.dict_at[at - 1] - 1)
                              : ocr_text_append(s, L" ", 1); /* the entry after the list is the space */
             if (!added)
                 return false;
+            int units = s->n - before;
+            OcrSpan step = {t, t + 1};
+            for (int u = 0; u < units; u++) {
+                if (!spans_addn(spans, &step, 1))
+                    return false;
+            }
+            last_start = before;
+            last_count = units;
             sum += best;
             kept++;
+        } else if (at && at == last && last_start >= start) {
+            for (int u = 0; u < last_count; u++)
+                spans->p[last_start + u].b = t + 1;
         }
         last = at;
     }
     *score = kept ? sum / (float)kept : 0;
+
+    int count = s->n - start;
+    if (count > 0) {
+        if (real_steps < 1.0f) real_steps = (float)(T > 0 ? T : 1);
+        int end_px = origin + MAXI(1, extent);
+        OcrSpan *sp = spans->p + start;
+        if (count == 1) {
+            sp[0].a = origin;
+            sp[0].b = end_px;
+        } else {
+            /* Convert each code unit's CTC step run into its pixel center. */
+            for (int i = 0; i < count; ) {
+                int j = i + 1;
+                while (j < count && sp[j].a == sp[i].a && sp[j].b == sp[i].b) j++;
+                float t0 = (float)sp[i].a, t1 = (float)sp[i].b;
+                int run = j - i;
+                for (int u = 0; u < run; u++) {
+                    float tc = t0 + (t1 - t0) * (((float)u + 0.5f) / (float)run);
+                    float norm = tc / real_steps;
+                    if (norm < 0.0f) norm = 0.0f;
+                    if (norm > 1.0f) norm = 1.0f;
+                    sp[i + u].a = origin + (int)(norm * (float)extent + 0.5f);
+                }
+                i = j;
+            }
+            /* Enforce non-decreasing centers and derive Voronoi midpoints. */
+            for (int i = 1; i < count; i++) {
+                if (sp[i].a < sp[i - 1].a) sp[i].a = sp[i - 1].a;
+            }
+            int prev_c = sp[0].a;
+            int step0 = sp[1].a - sp[0].a;
+            int avg_w = MAXI(2, extent / count);
+            int half0 = MAXI(avg_w / 2, step0 * 7 / 10);
+            int left0 = CLAMPI(prev_c - half0, origin, prev_c);
+            int cur_left = left0;
+            for (int i = 0; i < count - 1; i++) {
+                int c0 = sp[i].a, c1 = sp[i + 1].a;
+                int mid = CLAMPI((c0 + c1 + 1) / 2, cur_left, end_px);
+                sp[i].a = cur_left;
+                sp[i].b = mid;
+                cur_left = mid;
+            }
+            int last_c = sp[count - 1].a;
+            int step_last = last_c - (count >= 2 ? (sp[count - 2].a + sp[count - 2].b) / 2 : origin);
+            int half1 = MAXI(avg_w / 2, step_last * 7 / 10);
+            int right_end = CLAMPI(last_c + half1, cur_left, end_px);
+            if (right_end <= cur_left) right_end = end_px;
+            sp[count - 1].a = cur_left;
+            sp[count - 1].b = right_end;
+        }
+    }
     return true;
 }
 
@@ -816,13 +883,17 @@ static bool read_one(Reading *j, int at, int who)
         return false;
     }
     int steps = (int)MINI(dims[1], (int64_t)rw * dims[1] / W + 2); /* the rest is padding */
+    float real_steps = (float)rw * (float)dims[1] / (float)W;
+    int origin = turn ? b->t : b->l;
+    int extent = turn ? ch : cw;
     ln->text = sc->chars.n;
-    bool good = decode(p, steps, (int)dims[2], &sc->chars, &ln->score);
+    bool good = decode(p, steps, (int)dims[2], &sc->chars, &sc->spans, origin, extent, real_steps, &ln->score);
     G.o.ReleaseValue(res);
     if (!good)
         return false;
     ln->len = sc->chars.n - ln->text;
     ln->row = who;
+    ln->vertical = turn ? 1 : 0;
     ln->rc = (RECT){b->l, b->t, b->r, b->b};
     return true;
 }
@@ -873,13 +944,15 @@ static bool read_lines(const uint32_t *px, int stride, int w, int h, const Box *
         OcrLine *o = &out->line[out->n++];
         *o = *ln;
         o->text = out->chars.n;
-        if (!ocr_text_append(&out->chars, j->scratch[ln->row].chars.p + ln->text, ln->len))
+        if (!ocr_text_append(&out->chars, j->scratch[ln->row].chars.p + ln->text, ln->len) ||
+            !spans_addn(&out->spans, j->scratch[ln->row].spans.p + ln->text, ln->len))
             good = false;
     }
     for (int i = 0; i < REC_WORKERS; i++) {
         mem_free(j->scratch[i].t);
         mem_free(j->scratch[i].map);
         str_free(&j->scratch[i].chars);
+        spans_free(&j->scratch[i].spans);
     }
     mem_free(j->slot);
     mem_free(j);
@@ -1018,10 +1091,19 @@ bool ocr_run(const uint32_t *px, int stride, int w, int h, float screen, OcrOut 
             ln.rc.top += y0, ln.rc.bottom += y0;
             ln.text = out->chars.n;
             OcrLine *more = out->line;
-            if (!ocr_text_append(&out->chars, part.chars.p + part.line[i].text, ln.len))
+            if (!ocr_text_append(&out->chars, part.chars.p + part.line[i].text, ln.len) ||
+                !spans_addn(&out->spans, part.spans.p + part.line[i].text, ln.len))
                 more = NULL;
-            else if (out->n == cap)
-                more = mem_grow(out->line, (size_t)(cap = cap ? cap * 2 : 256) * sizeof(OcrLine));
+            else {
+                if (ln.vertical) {
+                    for (int k = 0; k < ln.len; k++) {
+                        out->spans.p[ln.text + k].a += y0;
+                        out->spans.p[ln.text + k].b += y0;
+                    }
+                }
+                if (out->n == cap)
+                    more = mem_grow(out->line, (size_t)(cap = cap ? cap * 2 : 256) * sizeof(OcrLine));
+            }
             if (!more) {
                 ocr_free(&part);
                 ocr_free(out);
@@ -1041,6 +1123,7 @@ void ocr_free(OcrOut *o)
 {
     mem_free(o->line);
     str_free(&o->chars);
+    spans_free(&o->spans);
     o->line = NULL;
     o->n = 0;
 }

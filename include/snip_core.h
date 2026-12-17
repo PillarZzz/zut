@@ -49,7 +49,7 @@ typedef struct {
 enum {
     SNIP_RECT=1, SNIP_ELLIPSE, SNIP_LINE, SNIP_ARROW, SNIP_PEN, SNIP_MARKER,
     SNIP_MOSAIC, SNIP_TEXT, SNIP_NUMBER, SNIP_SPOT, SNIP_LENS, SNIP_STAR,
-    SNIP_UNDO, SNIP_REDO, SNIP_LONG, SNIP_OCR, SNIP_OCR_COPY, SNIP_RECORD,
+    SNIP_UNDO, SNIP_REDO, SNIP_LONG, SNIP_OCR, SNIP_OCR_COPY, SNIP_TRANSLATE, SNIP_RECORD,
     SNIP_PIN, SNIP_SAVE, SNIP_CLOSE, SNIP_COPY
 };
 bool snip_core_subscribe(uint32_t version, uint32_t mask);
@@ -167,7 +167,7 @@ void snip_core_pin_default(bool top);
 bool snip_core_pin_ocr(const uint32_t *pixels, int32_t width, int32_t height);
 
 /* Shared live settings for native OS integration. */
-#define SNIP_HOTKEY_COUNT 11
+#define SNIP_HOTKEY_COUNT 12
 #define SNIP_HOTKEY_CAPTURE 0
 #define SNIP_HOTKEY_QUICK 2
 #define SNIP_HOTKEY_PIN 3
@@ -178,6 +178,7 @@ bool snip_core_pin_ocr(const uint32_t *pixels, int32_t width, int32_t height);
 #define SNIP_HOTKEY_OCR_COPY 8
 #define SNIP_HOTKEY_LONG 9
 #define SNIP_HOTKEY_WINDOW 10
+#define SNIP_HOTKEY_TRANSLATE 11
 typedef struct {
     uint32_t key;
     uint32_t modifiers;
@@ -207,6 +208,17 @@ void snip_core_reload_config(void);
 const char *snip_core_block_apps(void);
 bool snip_core_set_block_apps(const char *text);
 snip_rect_t snip_core_prefs_apps_rect(void);
+typedef struct {
+    int32_t preset;
+    int32_t target_lang;
+    const char *url;
+    const char *model;
+    const char *api_key;
+} snip_translate_config_t;
+snip_translate_config_t snip_core_translate_config(void);
+bool snip_core_set_translate_fields(const char *url, const char *model, const char *api_key);
+snip_rect_t snip_core_prefs_translate_rect(int32_t index);
+bool snip_core_prefs_popup_open(void);
 const char *snip_core_last_dir(void);
 void snip_core_set_last_dir(const char *path);
 const char *snip_core_output_dir(bool recording);

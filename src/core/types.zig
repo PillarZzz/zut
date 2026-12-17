@@ -136,6 +136,7 @@ pub const Action = enum(c_int) {
     ocr_copy = 7,
     open_settings = 8,
     quit = 9,
+    translate = 10,
 };
 
 // Semantic roles of retained compositor layers.
@@ -465,6 +466,15 @@ pub const Platform = extern struct {
     ) callconv(.c) bool = null,
     picker_sample: ?*const fn (ctx: ?*anyopaque, display: i32, rect: Rect, pixels: [*]u32) callconv(.c) bool = null,
     tooltip_timer: ?*const fn (ctx: ?*anyopaque, delay_ms: u32) callconv(.c) void = null,
+    translate_pin: ?*const fn (
+        ctx: ?*anyopaque,
+        display_index: i32,
+        frame: Rect,
+        pixels_bgra: [*]const u32,
+        width: i32,
+        height: i32,
+        stride_pixels: i32,
+    ) callconv(.c) bool = null,
     save_before_close: bool = false,
 };
 

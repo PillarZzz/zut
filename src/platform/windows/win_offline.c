@@ -200,8 +200,9 @@ bool win_ocr_installed(void) {
 }
 
 extern int __cdecl snip_ocr_v1(const wchar_t *, const uint32_t *, int, int, win_ocr_line_t, void *);
+extern int __cdecl snip_ocr_layout_v1(const wchar_t *, const uint32_t *, int, int, win_ocr_layout_line_t, void *);
 
-bool win_ocr_offline(const uint32_t *px, int w, int h, win_ocr_line_t emit, void *ctx) {
+static wchar_t *ensure_offline_dir(void) {
     /* Only the isolated, serial worker enters this function. Keep all
      * verified files open until that process exits. */
     static HANDLE locks[ARRAYSIZE(files) + 1];
@@ -209,21 +210,31 @@ bool win_ocr_offline(const uint32_t *px, int w, int h, win_ocr_line_t emit, void
     static bool loaded;
     if (!loaded) {
         wchar_t app[MAX_PATH];
-        if (!paths(app, dir)) return false;
+        if (!paths(app, dir)) return NULL;
         if (!win_ocr_installed()) {
-            if (!win_ocr_packed()) return false;
+            if (!win_ocr_packed()) return NULL;
             DWORD size = 0;
             HANDLE file;
             const BYTE *image = map_input(app, 16 * 1024 * 1024, &size, &file);
             bool ok = unpack(image, size, dir);
             if (image) UnmapViewOfFile(image);
             if (file != INVALID_HANDLE_VALUE) CloseHandle(file);
-            if (!ok) return false;
+            if (!ok) return NULL;
         }
-        if (!lock_package(dir, locks)) return false;
+        if (!lock_package(dir, locks)) return NULL;
         loaded = true;
     }
-    return snip_ocr_v1(dir, px, w, h, emit, ctx);
+    return dir;
+}
+
+bool win_ocr_offline(const uint32_t *px, int w, int h, win_ocr_line_t emit, void *ctx) {
+    wchar_t *dir = ensure_offline_dir();
+    return dir && snip_ocr_v1(dir, px, w, h, emit, ctx);
+}
+
+bool win_ocr_offline_layout(const uint32_t *px, int w, int h, win_ocr_layout_line_t emit, void *ctx) {
+    wchar_t *dir = ensure_offline_dir();
+    return dir && snip_ocr_layout_v1(dir, px, w, h, emit, ctx);
 }
 
 static LONG completion;

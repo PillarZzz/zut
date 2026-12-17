@@ -8,8 +8,8 @@ void mainCRTStartup(void) {
     DWORD len = GetModuleFileNameW(NULL, path, ARRAYSIZE(path));
     if (!len || len >= ARRAYSIZE(path)) ExitProcess(1);
     while (len && path[len - 1] != L'\\') --len;
-    if (!len || len + ARRAYSIZE(L"sniplite.exe") > ARRAYSIZE(path)) ExitProcess(1);
-    lstrcpyW(path + len, L"sniplite.exe");
+    if (!len || len + ARRAYSIZE(L"zut.exe") > ARRAYSIZE(path)) ExitProcess(1);
+    lstrcpyW(path + len, L"zut.exe");
 
     const WCHAR *tail = GetCommandLineW();
     while (*tail == L' ' || *tail == L'\t') ++tail;
@@ -18,8 +18,8 @@ void mainCRTStartup(void) {
         if (*tail == L'"') quoted = !quoted;
         ++tail;
     }
-    lstrcpyW(command, L"sniplite --cli");
-    len = ARRAYSIZE(L"sniplite --cli") - 1;
+    lstrcpyW(command, L"zut --cli");
+    len = ARRAYSIZE(L"zut --cli") - 1;
     if (len + lstrlenW(tail) >= ARRAYSIZE(command)) ExitProcess(1);
     lstrcpyW(command + len, tail);
 

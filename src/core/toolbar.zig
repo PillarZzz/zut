@@ -94,6 +94,7 @@ pub const ToolbarButtonId = enum(u8) {
     action_long,
     action_ocr,
     action_ocr_copy,
+    action_translate,
     action_rec,
     action_pin,
     action_save,
@@ -121,8 +122,8 @@ pub const PropActionId = enum(u8) {
 
 // The command dispatcher and the localized hints share the same bindings.
 pub const button_keys = [@backingInt(ToolbarButtonId.action_ok) + 1]config.EditorAction{
-    .none, .rect, .ellipse, .line, .arrow,    .pen,    .marker, .mosaic, .text, .number, .spot, .lens, .none,
-    .undo, .redo, .long,    .ocr,  .ocr_copy, .record, .pin,    .save,   .none, .copy,
+    .none, .rect, .ellipse, .line, .arrow,    .pen,      .marker, .mosaic, .text, .number, .spot, .lens, .none,
+    .undo, .redo, .long,    .ocr,  .ocr_copy, .translate, .record, .pin,    .save, .none,   .copy,
 };
 
 // A stationary control keeps its timer even when the pointer moves within it.
@@ -258,6 +259,8 @@ pub const PropBarState = struct {
     sampling_color: bool = false,
     can_front: bool = false,
     can_back: bool = false,
+    toolbar_order: [config.TOOLBAR_SLOT_COUNT]u8 = config.DEFAULT_TOOLBAR_ORDER,
+    toolbar_mask: u32 = config.DEFAULT_TOOLBAR_MASK,
 
     pub fn variant_count(self: PropBarState) u8 {
         return switch (self.tool) {
@@ -401,7 +404,65 @@ pub fn tool_button(t: ToolKind) ToolbarButtonId {
     return @fromBackingInt(@intCast(@backingInt(t)));
 }
 
-fn button_icon(btn: ToolbarButtonId) icons.IconKind {
+pub fn slot_button(slot: u8, groups: Groups, stroke: u8) ToolbarButtonId {
+    return switch (@as(config.ToolbarSlot, @fromBackingInt(@min(slot, config.TOOLBAR_SLOT_COUNT - 1)))) {
+        .shape => tool_button(groups.shape),
+        .stroke => if (stroke < 3) .tool_line else .tool_arrow,
+        .brush => tool_button(groups.brush),
+        .mosaic => .tool_mosaic,
+        .text => .tool_text,
+        .number => .tool_number,
+        .spot => .tool_spot,
+        .lens => .tool_lens,
+        .undo => .action_undo,
+        .redo => .action_redo,
+        .long => .action_long,
+        .rec => .action_rec,
+        .ocr => .action_ocr,
+        .ocr_copy => .action_ocr_copy,
+        .translate => .action_translate,
+        .pin => .action_pin,
+        .save => .action_save,
+        .close => .action_close,
+        .ok => .action_ok,
+    };
+}
+
+pub fn slot_category(slot: u8) u8 {
+    if (slot <= 7) return 0; // annotation tools
+    if (slot <= 9) return 1; // undo / redo
+    return 2; // capture & output actions
+}
+
+pub fn slot_icon(slot: u8, shape_tool: u8, brush_tool: u8, stroke_choice: u8, uniform_arrow: bool) icons.IconKind {
+    return switch (@as(config.ToolbarSlot, @fromBackingInt(@min(slot, config.TOOLBAR_SLOT_COUNT - 1)))) {
+        .shape => switch (shape_tool) {
+            2 => .ellipse,
+            12 => .star,
+            else => .rect,
+        },
+        .stroke => if (stroke_choice < 3) .line else if (stroke_choice >= 6 or uniform_arrow) .arrow_uniform else .arrow,
+        .brush => if (brush_tool == 6) .marker else .pen,
+        .mosaic => .mosaic,
+        .text => .text,
+        .number => .number,
+        .spot => .spot,
+        .lens => .lens,
+        .undo => .undo,
+        .redo => .redo,
+        .long => .long_shot,
+        .rec => .rec,
+        .ocr => .ocr,
+        .ocr_copy => .ocr_copy,
+        .translate => .translate,
+        .pin => .pin,
+        .save => .save,
+        .close => .close,
+        .ok => .ok,
+    };
+}
+
+pub fn button_icon(btn: ToolbarButtonId) icons.IconKind {
     if (button_to_tool(btn)) |tool| return @fromBackingInt(@intCast(@backingInt(tool) - 1));
     return switch (btn) {
         .action_undo => .undo,
@@ -410,6 +471,7 @@ fn button_icon(btn: ToolbarButtonId) icons.IconKind {
         .action_rec => .rec,
         .action_ocr => .ocr,
         .action_ocr_copy => .ocr_copy,
+        .action_translate => .translate,
         .action_pin => .pin,
         .action_save => .save,
         .action_close => .close,
@@ -435,9 +497,9 @@ fn box(x: i32, y: i32, w: i32, h: i32) Rect {
 pub const ToolbarLayout = struct {
     bar_rect: Rect = .{},
     prop_rect: Rect = .{},
-    buttons: [18]ToolbarButtonId = @splat(.none),
-    button_rects: [18]Rect = @splat(.{}),
-    sep_rects: [6]Rect = @splat(.{}),
+    buttons: [19]ToolbarButtonId = @splat(.none),
+    button_rects: [19]Rect = @splat(.{}),
+    sep_rects: [12]Rect = @splat(.{}),
     sep_count: usize = 0,
     size_rects: [3]Rect = @splat(.{}),
     color_rects: [types.PALETTE_SIZE]Rect = @splat(.{}),
@@ -529,8 +591,51 @@ pub const ToolbarLayout = struct {
     pub fn compute(sel: Rect, bounds: Rect, scale: f32, show_props: bool, state: PropBarState, position: ?types.Point) ToolbarLayout {
         var b = ToolbarLayout{ .stroke = state.groups.stroke };
         const gap = px(6, scale);
-        const count: i32 = 16 + 2 * @as(i32, @intFromBool(state.show_ocr)) - 2 * @as(i32, @intFromBool(state.pin_edit));
-        const split = count * px(30, scale) + 2 * (px(9, scale) + px(4, scale)) > bounds.width();
+
+        // Resolve visible buttons in the user's customized order.
+        var vis_ids: [config.TOOLBAR_SLOT_COUNT]ToolbarButtonId = @splat(.none);
+        var vis_cats: [config.TOOLBAR_SLOT_COUNT]u8 = @splat(0);
+        var vis_n: usize = 0;
+        for (state.toolbar_order) |slot| {
+            if (slot >= config.TOOLBAR_SLOT_COUNT) continue;
+            if ((state.toolbar_mask & (@as(u32, 1) << @intCast(slot))) == 0) continue;
+            const id = slot_button(slot, state.groups, b.stroke);
+            if (state.pin_edit and (id == .action_long or id == .action_rec)) continue;
+            if (!state.show_ocr and (id == .action_ocr or id == .action_ocr_copy or id == .action_translate)) continue;
+            vis_ids[vis_n] = id;
+            vis_cats[vis_n] = slot_category(slot);
+            vis_n += 1;
+        }
+        if (vis_n == 0) {
+            vis_ids[0] = .action_close;
+            vis_cats[0] = 2;
+            vis_ids[1] = .action_ok;
+            vis_cats[1] = 2;
+            vis_n = 2;
+        }
+
+        // Insert subtle dividers at category transitions (identical to original 2 dividers in default order).
+        var transitions: usize = 0;
+        for (1..vis_n) |i| {
+            if (vis_cats[i] != vis_cats[i - 1]) transitions += 1;
+        }
+        const use_seps = transitions > 0 and transitions <= 4;
+        const count: i32 = @intCast(vis_n);
+        const total_seps: i32 = if (use_seps) @intCast(transitions) else 0;
+        const split_at: usize = @divTrunc(vis_n + 1, 2);
+        const split = vis_n > 2 and (count * px(30, scale) + total_seps * px(9, scale) + 2 * px(4, scale) > bounds.width());
+
+        var row0_seps: i32 = 0;
+        var row1_seps: i32 = 0;
+        if (use_seps and split) {
+            for (1..vis_n) |i| {
+                if (i == split_at) continue;
+                if (vis_cats[i] != vis_cats[i - 1]) {
+                    if (i < split_at) row0_seps += 1 else row1_seps += 1;
+                }
+            }
+        }
+
         var bs = @min(px(30, scale), 255);
         var tw: i32 = 0;
         var pw: i32 = 0;
@@ -540,7 +645,13 @@ pub const ToolbarLayout = struct {
             b.button = bs;
             b.pad = @max(1, px(4, float(bs) / 30));
             b.sep = @max(1, px(9, float(bs) / 30));
-            tw = 2 * b.pad + if (split) @max(8 * bs, (count - 8) * bs + b.sep) else count * bs + 2 * b.sep;
+            if (split) {
+                const r0_w = @as(i32, @intCast(split_at)) * bs + row0_seps * b.sep;
+                const r1_w = @as(i32, @intCast(vis_n - split_at)) * bs + row1_seps * b.sep;
+                tw = 2 * b.pad + @max(r0_w, r1_w);
+            } else {
+                tw = 2 * b.pad + count * bs + total_seps * b.sep;
+            }
             pw = if (show_props) b.property_row(state, 0, 0) else 0;
             b.action_count = 0;
             b.sep_count = 0;
@@ -572,25 +683,15 @@ pub const ToolbarLayout = struct {
         }
         b.bar_rect = box(x, y, tw, th);
         var row = Run{ .bar = &b, .x = x + b.pad, .y = y + b.pad };
-        const order = [_]ToolbarButtonId{
-            tool_button(state.groups.shape), if (b.stroke < 3) .tool_line else .tool_arrow, tool_button(state.groups.brush),
-            .tool_mosaic,                    .tool_text,                                    .tool_number,
-            .tool_spot,                      .tool_lens,                                    .action_undo,
-            .action_redo,                    .action_long,                                  .action_rec,
-            .action_ocr,                     .action_ocr_copy,                              .action_pin,
-            .action_save,                    .action_close,                                 .action_ok,
-        };
-        var n: usize = 0;
-        for (order, 0..) |id, i| {
-            if (state.pin_edit and (id == .action_long or id == .action_rec)) continue;
-            if (!state.show_ocr and (id == .action_ocr or id == .action_ocr_copy)) continue;
-            if (i == 8 and split) {
+        for (0..vis_n) |i| {
+            if (split and i == split_at) {
                 row.x = x + b.pad;
                 row.y += bs;
-            } else if (i == 8 or n == 10) row.separate();
-            b.buttons[n] = id;
-            b.button_rects[n] = row.take(1);
-            n += 1;
+            } else if (use_seps and i > 0 and vis_cats[i] != vis_cats[i - 1]) {
+                row.separate();
+            }
+            b.buttons[i] = vis_ids[i];
+            b.button_rects[i] = row.take(1);
         }
         if (pw > 0) {
             b.prop_rect = box(left, py, pw, ph);

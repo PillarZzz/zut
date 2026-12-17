@@ -96,9 +96,9 @@ static int parse(int argc, wchar_t **av) {
     }
     if (eq(cmd,L"help") || eq(cmd,L"--help") || eq(cmd,L"-h") || eq(cmd,L"/?")) {
         cli_message("Commands");
-        print_line("  sniplite start | status | quit | settings [page] | pin | pick | ocr [--copy]\n");
+        print_line("  zut start | status | quit | settings [page] | pin | pick | ocr [--copy]\n");
         cli_message("Capture options");
-        print_line("  sniplite capture [--full | --rect x,y,w,h] [--out image.png] [--clip] [--pin] [--wait] [--once] [--json]\n");
+        print_line("  zut capture [--full | --rect x,y,w,h] [--out image.png] [--clip] [--pin] [--wait] [--once] [--json]\n");
         return OK;
     }
     static const wchar_t *verbs[] = {L"start",L"status",L"quit",L"settings",L"capture",L"pin",L"pick",L"ocr"};
@@ -159,7 +159,7 @@ int win_cli_parse(void) {
     LocalFree(args);
     if (rc == BAD_ARGUMENT) {
         if (client.flags & JSON) print_line("{\"ok\":false,\"error\":\"invalid arguments\"}\n");
-        else cli_message("Invalid arguments. Run sniplite --help.");
+        else cli_message("Invalid arguments. Run zut --help.");
     }
     return rc;
 }

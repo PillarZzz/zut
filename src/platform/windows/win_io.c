@@ -191,7 +191,7 @@ static void show_notice(POINT pt, const WCHAR *text, const WCHAR *detail, bool c
     MONITORINFO mi = {.cbSize = sizeof(mi)};
     if (!GetMonitorInfoW(MonitorFromPoint(pt, MONITOR_DEFAULTTONEAREST), &mi)) return;
     WNDCLASSW cls = {.lpfnWndProc = notice_proc, .hInstance = GetModuleHandleW(NULL),
-                     .lpszClassName = L"sniplite.notice"};
+                     .lpszClassName = L"zut.notice"};
     RegisterClassW(&cls);
     notice = CreateWindowExW(WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW | WS_EX_TOPMOST | WS_EX_TRANSPARENT | WS_EX_LAYERED,
         cls.lpszClassName, text, WS_POPUP, pt.x, pt.y, 1, 1, NULL, NULL, cls.hInstance, NULL);
@@ -485,7 +485,7 @@ static bool choose_image_path(wchar_t *path_buf, const char *default_name_utf8, 
     if (default_name_utf8 && *default_name_utf8) {
         if (!MultiByteToWideChar(CP_UTF8, 0, default_name_utf8, -1, name, MAX_PATH - 4)) return false;
     } else if (!win_capture_stem(name)) {
-        lstrcpyW(name, L"sniplite");
+        lstrcpyW(name, L"zut");
     }
     /* The shell can prefer a recent folder to lpstrInitialDir. Pass the full name. */
     int n = 0;
@@ -604,7 +604,7 @@ bool win_hdr_output(void *ctx, const uint8_t *png, size_t length, int32_t mode,
         }
         message = "Could not save the HDR image.";
     }
-    MessageBoxW(GetActiveWindow(), win_label(text, message), L"sniplite",
+    MessageBoxW(GetActiveWindow(), win_label(text, message), L"zut",
                 MB_OK | MB_TOPMOST | (mode == 3 ? MB_ICONINFORMATION : MB_ICONERROR));
     return mode == 3;
 }
@@ -617,6 +617,13 @@ typedef struct {
     int w, h;
 } pin_bitmap_t;
 
+enum { PIN_OCR_NONE = 0, PIN_OCR_PENDING, PIN_OCR_RUNNING, PIN_OCR_DONE };
+
+typedef struct {
+    int line;
+    int ch;
+} pin_text_pos_t;
+
 typedef struct {
     win_context_t *win;
     HWND hwnd;
@@ -627,14 +634,383 @@ typedef struct {
     bool topmost, dragging, coarse, saving;
     POINT start, anchor;
     wchar_t badge[32];
+    win_ocr_layout_t *text_layout;
+    uint8_t ocr_state;
+    uint32_t ocr_gen;
+    bool selecting, has_sel;
+    pin_text_pos_t sel_anchor, sel_active;
+    DWORD last_click_tick;
+    POINT last_click_pt;
+    int click_streak;
+    pin_bitmap_t orig_image;
+    pin_bitmap_t trans_image;
+    win_ocr_layout_t *orig_layout;
+    win_ocr_layout_t *trans_layout;
+    win_tr_plan_t *tr_plan;
+    win_tr_job_t *tr_job;
+    uint32_t tr_gen;
+    bool tr_pending_after_ocr;
+    bool tr_running;
+    bool has_translation;
+    bool showing_orig;
 } win_pin_data_t;
 
 static pin_bitmap_t pin_stage;
 static HWND stage_owner, editing_pin;
 static snip_rect_t editing_frame;
+static bool g_hide_pin_borders;
 enum { PIN_BADGE = 1, PIN_REFINE };
-enum { PIN_COPY = 1, PIN_SAVE, PIN_EDIT, PIN_OCR, PIN_RESET, PIN_TOP_ALL, PIN_TOP,
-       PIN_CLOSE, PIN_CLOSE_ALL, PIN_PREFS, PIN_TRANSFORM = 20 };
+enum { PIN_COPY = 1, PIN_SAVE, PIN_EDIT, PIN_OCR, PIN_TRANSLATE, PIN_TOGGLE_TR, PIN_COPY_TR,
+       PIN_RESET, PIN_TOP_ALL, PIN_TOP, PIN_CLOSE, PIN_CLOSE_ALL, PIN_PREFS, PIN_COPY_IMAGE, PIN_TRANSFORM = 20 };
+
+static bool present_pin(win_pin_data_t *p, RECT bounds, bool coarse);
+static void pin_status(win_pin_data_t *p, const wchar_t *text);
+static void pin_status_ms(win_pin_data_t *p, const wchar_t *text, UINT ms);
+static void pin_launch_translation(win_pin_data_t *p);
+static void pin_begin_translate(win_pin_data_t *p);
+static void pin_toggle_translation(win_pin_data_t *p);
+static void pin_copy_all_translation(win_pin_data_t *p);
+static void pin_clear_translation(win_pin_data_t *p);
+
+typedef struct {
+    win_context_t *win;
+    HWND hwnd;
+    uint32_t gen;
+} pin_ocr_req_t;
+
+static inline bool pin_pos_less(pin_text_pos_t a, pin_text_pos_t b) {
+    return a.line < b.line || (a.line == b.line && a.ch < b.ch);
+}
+
+static inline bool pin_pos_equal(pin_text_pos_t a, pin_text_pos_t b) {
+    return a.line == b.line && a.ch == b.ch;
+}
+
+static void pin_clear_sel(win_pin_data_t *p) {
+    p->selecting = false;
+    p->has_sel = false;
+    p->sel_anchor = (pin_text_pos_t){-1, 0};
+    p->sel_active = (pin_text_pos_t){-1, 0};
+}
+
+static void pin_screen_to_image(const win_pin_data_t *p, POINT pt, double *ix, double *iy) {
+    int bw = max(1, p->bounds.right - p->bounds.left);
+    int bh = max(1, p->bounds.bottom - p->bounds.top);
+    *ix = (double)(pt.x - p->bounds.left) * (double)p->image.w / (double)bw;
+    *iy = (double)(pt.y - p->bounds.top) * (double)p->image.h / (double)bh;
+}
+
+static void pin_line_bounds(const win_ocr_layout_t *l, uint32_t li, int *x0, int *y0, int *x1, int *y1) {
+    const win_ocr_line_rec_t *ln = &win_ocr_layout_lines(l)[li];
+    const win_ocr_char_span_t *sp = win_ocr_layout_spans(l) + ln->char_offset;
+    if (ln->vertical) {
+        *x0 = ln->left;
+        *x1 = ln->right;
+        *y0 = ln->char_count ? min(ln->top, sp[0].a) : ln->top;
+        *y1 = ln->char_count ? max(ln->bottom, sp[ln->char_count - 1].b) : ln->bottom;
+    } else {
+        *x0 = ln->char_count ? min(ln->left, sp[0].a) : ln->left;
+        *x1 = ln->char_count ? max(ln->right, sp[ln->char_count - 1].b) : ln->right;
+        *y0 = ln->top;
+        *y1 = ln->bottom;
+    }
+}
+
+static int pin_caret_in_line(const win_ocr_layout_t *l, uint32_t li, double ix, double iy) {
+    const win_ocr_line_rec_t *ln = &win_ocr_layout_lines(l)[li];
+    const win_ocr_char_span_t *sp = win_ocr_layout_spans(l) + ln->char_offset;
+    double coord = ln->vertical ? iy : ix;
+    for (uint32_t i = 0; i < ln->char_count; ++i) {
+        double mid = 0.5 * ((double)sp[i].a + (double)sp[i].b);
+        if (coord < mid) return (int)i;
+    }
+    return (int)ln->char_count;
+}
+
+/* True when screen point pt hovers over a recognized text line on the pin. */
+static bool pin_hit_text(const win_pin_data_t *p, POINT pt, pin_text_pos_t *out) {
+    const win_ocr_layout_t *l = p->text_layout;
+    if (!l || !l->line_count) return false;
+    double ix, iy;
+    pin_screen_to_image(p, pt, &ix, &iy);
+    double inv_zoom = p->zoom > 0.05f ? 1.0 / (double)p->zoom : 20.0;
+    double pad_x = max(2.0, min(8.0, 3.0 * inv_zoom));
+    double pad_y = max(1.0, min(6.0, 2.0 * inv_zoom));
+    int best = -1;
+    double best_dist = 1e30;
+    for (uint32_t i = 0; i < l->line_count; ++i) {
+        int x0, y0, x1, y1;
+        pin_line_bounds(l, i, &x0, &y0, &x1, &y1);
+        if (ix >= (double)x0 - pad_x && ix <= (double)x1 + pad_x &&
+            iy >= (double)y0 - pad_y && iy <= (double)y1 + pad_y) {
+            double cx = 0.5 * ((double)x0 + (double)x1);
+            double cy = 0.5 * ((double)y0 + (double)y1);
+            double dy = iy - cy;
+            double dx = (ix < x0) ? (x0 - ix) : (ix > x1 ? ix - x1 : 0.0);
+            double dist = dy * dy * 4.0 + dx * dx + (ix - cx) * (ix - cx) * 1e-4;
+            if (dist < best_dist) {
+                best_dist = dist;
+                best = (int)i;
+            }
+        }
+    }
+    if (best < 0) return false;
+    if (out) {
+        out->line = best;
+        out->ch = pin_caret_in_line(l, (uint32_t)best, ix, iy);
+    }
+    return true;
+}
+
+/* Map any drag point (including inter-line whitespace or margins) to the nearest caret. */
+static pin_text_pos_t pin_nearest_caret(const win_pin_data_t *p, POINT pt) {
+    const win_ocr_layout_t *l = p->text_layout;
+    if (!l || !l->line_count) return (pin_text_pos_t){-1, 0};
+    double ix, iy;
+    pin_screen_to_image(p, pt, &ix, &iy);
+    int best = 0;
+    double best_score = 1e30;
+    for (uint32_t i = 0; i < l->line_count; ++i) {
+        int x0, y0, x1, y1;
+        pin_line_bounds(l, i, &x0, &y0, &x1, &y1);
+        double dy = (iy < y0) ? (y0 - iy) : (iy > y1 ? iy - y1 : 0.0);
+        double dx = (ix < x0) ? (x0 - ix) : (ix > x1 ? ix - x1 : 0.0);
+        double mid_y = 0.5 * ((double)y0 + (double)y1);
+        double score = dy * dy * 16.0 + dx * dx + (iy - mid_y) * (iy - mid_y) * 0.05;
+        if (score < best_score) {
+            best_score = score;
+            best = (int)i;
+        }
+    }
+    return (pin_text_pos_t){best, pin_caret_in_line(l, (uint32_t)best, ix, iy)};
+}
+
+static int pin_char_class(WCHAR c) {
+    if (c == L' ' || c == L'\t' || c == L'\r' || c == L'\n') return 0;
+    if ((c >= L'0' && c <= L'9') || (c >= L'A' && c <= L'Z') || (c >= L'a' && c <= L'z') ||
+        c == L'_' || c == L'-' || c == L'.') return 1;
+    if (c >= 0x4E00 && c <= 0x9FFF) return 2;
+    return 3;
+}
+
+static void pin_select_word(win_pin_data_t *p, pin_text_pos_t pos) {
+    const win_ocr_layout_t *l = p->text_layout;
+    if (!l || pos.line < 0 || (uint32_t)pos.line >= l->line_count) return;
+    const win_ocr_line_rec_t *ln = &win_ocr_layout_lines(l)[pos.line];
+    if (!ln->char_count) return;
+    const WCHAR *chars = win_ocr_layout_chars(l) + ln->char_offset;
+    int idx = min(max(pos.ch, 0), (int)ln->char_count - 1);
+    if (pos.ch > 0 && pos.ch == (int)ln->char_count) idx = (int)ln->char_count - 1;
+    int cls = pin_char_class(chars[idx]);
+    int a = idx, b = idx + 1;
+    if (cls == 1 || cls == 2) {
+        while (a > 0 && pin_char_class(chars[a - 1]) == cls) --a;
+        while (b < (int)ln->char_count && pin_char_class(chars[b]) == cls) ++b;
+    }
+    p->sel_anchor = (pin_text_pos_t){pos.line, a};
+    p->sel_active = (pin_text_pos_t){pos.line, b};
+    p->has_sel = b > a;
+}
+
+static void pin_select_line(win_pin_data_t *p, int line) {
+    const win_ocr_layout_t *l = p->text_layout;
+    if (!l || line < 0 || (uint32_t)line >= l->line_count) return;
+    const win_ocr_line_rec_t *ln = &win_ocr_layout_lines(l)[line];
+    p->sel_anchor = (pin_text_pos_t){line, 0};
+    p->sel_active = (pin_text_pos_t){line, (int)ln->char_count};
+    p->has_sel = ln->char_count > 0;
+}
+
+static void pin_select_all_text(win_pin_data_t *p) {
+    const win_ocr_layout_t *l = p->text_layout;
+    if (!l || !l->line_count) return;
+    uint32_t last = l->line_count - 1;
+    p->sel_anchor = (pin_text_pos_t){0, 0};
+    p->sel_active = (pin_text_pos_t){(int)last, (int)win_ocr_layout_lines(l)[last].char_count};
+    p->has_sel = l->char_count > 0;
+}
+
+static bool pin_copy_selected_text(win_pin_data_t *p) {
+    const win_ocr_layout_t *l = p->text_layout;
+    if (!p->has_sel || !l || !l->line_count) return false;
+    pin_text_pos_t s = p->sel_anchor, e = p->sel_active;
+    if (pin_pos_less(e, s)) { pin_text_pos_t t = s; s = e; e = t; }
+    if (s.line < 0 || e.line < 0 || (uint32_t)e.line >= l->line_count || pin_pos_equal(s, e)) return false;
+
+    const win_ocr_line_rec_t *lines = win_ocr_layout_lines(l);
+    const WCHAR *chars = win_ocr_layout_chars(l);
+    size_t cap = 2;
+    for (int li = s.line; li <= e.line; ++li) cap += lines[li].char_count + 2;
+    HGLOBAL mem = GlobalAlloc(GMEM_MOVEABLE, cap * sizeof(WCHAR));
+    if (!mem) return false;
+    WCHAR *buf = GlobalLock(mem);
+    if (!buf) { GlobalFree(mem); return false; }
+
+    size_t n = 0;
+    int prev_li = -1;
+    for (int li = s.line; li <= e.line; ++li) {
+        const win_ocr_line_rec_t *ln = &lines[li];
+        int c0 = li == s.line ? max(0, min(s.ch, (int)ln->char_count)) : 0;
+        int c1 = li == e.line ? max(0, min(e.ch, (int)ln->char_count)) : (int)ln->char_count;
+        if (c1 <= c0) continue;
+        if (prev_li >= 0) {
+            const win_ocr_line_rec_t *prev = &lines[prev_li];
+            if (ln->row == prev->row) {
+                int gap = ln->left - prev->right;
+                int h = max(1, prev->bottom - prev->top);
+                buf[n++] = gap > h * 3 / 2 ? L'\t' : L' ';
+            } else {
+                buf[n++] = L'\r';
+                buf[n++] = L'\n';
+            }
+        }
+        memcpy(buf + n, chars + ln->char_offset + c0, (size_t)(c1 - c0) * sizeof(WCHAR));
+        n += (size_t)(c1 - c0);
+        prev_li = li;
+    }
+    buf[n] = 0;
+    if (!n) {
+        GlobalUnlock(mem);
+        GlobalFree(mem);
+        return false;
+    }
+    bool ok = publish_text(p->hwnd, mem, buf, NULL);
+    win_label_t text;
+    pin_status(p, win_label(text, ok ? "Copied" : "Copy failed"));
+    return ok;
+}
+
+static void pin_blend_selection(const win_pin_data_t *p, uint32_t *stage_px, int stage_stride,
+                                int view_w, int view_h, RECT img_rect) {
+    const win_ocr_layout_t *l = p->text_layout;
+    if (!stage_px || !p->has_sel || !l || !l->line_count) return;
+    pin_text_pos_t s = p->sel_anchor, e = p->sel_active;
+    if (pin_pos_less(e, s)) { pin_text_pos_t t = s; s = e; e = t; }
+    if (s.line < 0 || e.line < 0 || (uint32_t)e.line >= l->line_count || pin_pos_equal(s, e)) return;
+
+    const win_ocr_line_rec_t *lines = win_ocr_layout_lines(l);
+    const win_ocr_char_span_t *spans = win_ocr_layout_spans(l);
+    int bw = max(1, img_rect.right - img_rect.left);
+    int bh = max(1, img_rect.bottom - img_rect.top);
+    int iw = max(1, p->image.w), ih = max(1, p->image.h);
+    int clip_l = max(0, img_rect.left), clip_t = max(0, img_rect.top);
+    int clip_r = min(view_w, img_rect.right), clip_b = min(view_h, img_rect.bottom);
+
+    for (int li = s.line; li <= e.line; ++li) {
+        const win_ocr_line_rec_t *ln = &lines[li];
+        int c0 = li == s.line ? max(0, min(s.ch, (int)ln->char_count)) : 0;
+        int c1 = li == e.line ? max(0, min(e.ch, (int)ln->char_count)) : (int)ln->char_count;
+        if (c1 <= c0) continue;
+        const win_ocr_char_span_t *sp = spans + ln->char_offset;
+        int lx0, ly0, lx1, ly1;
+        if (ln->vertical) {
+            lx0 = ln->left;
+            lx1 = ln->right;
+            ly0 = sp[c0].a;
+            ly1 = sp[c1 - 1].b;
+        } else {
+            lx0 = sp[c0].a;
+            lx1 = sp[c1 - 1].b;
+            ly0 = ln->top;
+            ly1 = ln->bottom;
+        }
+        int dx0 = max(clip_l, img_rect.left + MulDiv(lx0, bw, iw));
+        int dy0 = max(clip_t, img_rect.top + MulDiv(ly0, bh, ih));
+        int dx1 = min(clip_r, img_rect.left + MulDiv(lx1, bw, iw));
+        int dy1 = min(clip_b, img_rect.top + MulDiv(ly1, bh, ih));
+        if (dx1 <= dx0 || dy1 <= dy0) continue;
+        for (int y = dy0; y < dy1; ++y) {
+            uint32_t *row = stage_px + (size_t)y * (size_t)stage_stride;
+            for (int x = dx0; x < dx1; ++x) {
+                uint32_t px = row[x];
+                uint32_t b = ((px & 0xFFu) * 163u + 255u * 92u + 128u) >> 8;
+                uint32_t g = (((px >> 8) & 0xFFu) * 163u + 140u * 92u + 128u) >> 8;
+                uint32_t r = (((px >> 16) & 0xFFu) * 163u + 26u * 92u + 128u) >> 8;
+                row[x] = 0xFF000000u | (r << 16) | (g << 8) | b;
+            }
+        }
+    }
+}
+
+static win_pin_data_t *pin_data(HWND hwnd);
+
+static void pin_ocr_layout_done(win_ocr_layout_t *layout, bool ok, void *user_data) {
+    pin_ocr_req_t *req = user_data;
+    win_context_t *win = req->win;
+    HWND target = req->hwnd;
+    uint32_t gen = req->gen;
+    free(req);
+
+    win_pin_data_t *p = NULL;
+    for (int i = 0; i < win->pin_count; ++i) {
+        if (win->pin_windows[i] == target) {
+            p = pin_data(target);
+            break;
+        }
+    }
+    if (!p || p->ocr_gen != gen) {
+        free(layout);
+        return;
+    }
+    if (p->orig_layout) free(p->orig_layout);
+    else if (p->text_layout && p->text_layout != p->trans_layout) free(p->text_layout);
+    p->orig_layout = (ok && layout && layout->line_count) ? layout : NULL;
+    if (!p->orig_layout) free(layout);
+    if (!p->has_translation || p->showing_orig) p->text_layout = p->orig_layout;
+    p->ocr_state = ok ? PIN_OCR_DONE : PIN_OCR_NONE;
+    if (p->tr_pending_after_ocr) {
+        p->tr_pending_after_ocr = false;
+        if (p->orig_layout) {
+            pin_launch_translation(p);
+        } else {
+            p->tr_running = false;
+            win_label_t msg;
+            pin_status_ms(p, win_label(msg, "No text was recognized."), 1800);
+        }
+    }
+    if (p->text_layout && IsWindowVisible(target)) {
+        POINT pt;
+        if (GetCursorPos(&pt) && WindowFromPoint(pt) == target) {
+            SendMessageW(target, WM_SETCURSOR, (WPARAM)target, MAKELPARAM(HTCLIENT, WM_MOUSEMOVE));
+        }
+    }
+}
+
+void win_pin_ocr_pump(win_context_t *win) {
+    if (!win || win->ocr_job || !snip_core_settings().ocr_enabled) return;
+    if (!win_ocr_installed() && !win_ocr_packed()) return;
+    for (int i = 0; i < win->pin_count; ++i) {
+        HWND hwnd = win->pin_windows[i];
+        win_pin_data_t *p = pin_data(hwnd);
+        if (!p || p->ocr_state != PIN_OCR_PENDING) continue;
+        const pin_bitmap_t *src = p->orig_image.dib ? &p->orig_image : &p->image;
+        if (!src->pixels) continue;
+        pin_ocr_req_t *req = malloc(sizeof(*req));
+        if (!req) return;
+        *req = (pin_ocr_req_t){win, hwnd, p->ocr_gen};
+        p->ocr_state = PIN_OCR_RUNNING;
+        if (!win_ocr_layout_async(win, src->pixels, src->w, src->h, src->w, pin_ocr_layout_done, req)) {
+            free(req);
+            p->ocr_state = PIN_OCR_NONE;
+        }
+        return;
+    }
+}
+
+static void pin_schedule_ocr(win_pin_data_t *p) {
+    if (p->orig_layout) free(p->orig_layout);
+    else if (p->text_layout && p->text_layout != p->trans_layout) free(p->text_layout);
+    p->orig_layout = NULL;
+    if (!p->has_translation || p->showing_orig) p->text_layout = NULL;
+    pin_clear_sel(p);
+    p->ocr_gen++;
+    if (snip_core_settings().ocr_enabled && (win_ocr_installed() || win_ocr_packed())) {
+        p->ocr_state = PIN_OCR_PENDING;
+        win_pin_ocr_pump(p->win);
+    } else {
+        p->ocr_state = PIN_OCR_NONE;
+    }
+}
 
 static win_pin_data_t *pin_data(HWND hwnd) {
     return (win_pin_data_t *)(intptr_t)GetWindowLongPtrW(hwnd, GWLP_USERDATA);
@@ -688,11 +1064,18 @@ static bool draw_pin_image(win_pin_data_t *p, HDC dst, RECT r, bool coarse) {
     return ok != FALSE;
 }
 
-static bool draw_pin(win_pin_data_t *p, HDC dst, RECT r, bool coarse) {
+static bool draw_pin(win_pin_data_t *p, HDC dst, RECT r, bool coarse,
+                     uint32_t *stage_px, int stage_stride, int view_w, int view_h) {
     if (!draw_pin_image(p, dst, r, coarse)) return false;
+    if (stage_px && p->has_sel) {
+        GdiFlush();
+        pin_blend_selection(p, stage_px, stage_stride, view_w, view_h, r);
+    }
     HBRUSH brush = GetStockObject(DC_BRUSH);
-    SetDCBrushColor(dst, GetForegroundWindow() == p->hwnd ? RGB(26, 140, 255) : RGB(128, 128, 128));
-    FrameRect(dst, &r, brush);
+    if (!g_hide_pin_borders) {
+        SetDCBrushColor(dst, GetForegroundWindow() == p->hwnd ? RGB(34, 197, 94) : RGB(128, 128, 128));
+        FrameRect(dst, &r, brush);
+    }
     if (*p->badge) {
         int pad = MulDiv(6, GetDpiForWindow(p->hwnd), 96);
         HFONT font = CreateFontW(-2 * pad, 0, 0, 0, FW_NORMAL, 0, 0, 0, DEFAULT_CHARSET,
@@ -732,7 +1115,7 @@ static bool present_pin(win_pin_data_t *p, RECT bounds, bool coarse) {
     if (!dc) return false;
     SelectObject(dc, pin_stage.dib);
     IntersectClipRect(dc, 0, 0, size.cx, size.cy);
-    bool drawn = draw_pin(p, dc, image, coarse);
+    bool drawn = draw_pin(p, dc, image, coarse, pin_stage.pixels, pin_stage.w, size.cx, size.cy);
     POINT position = {view.left, view.top}, origin = {0};
     BLENDFUNCTION blend = {AC_SRC_OVER, 0, (BYTE)(p->opacity * 255 / 100), 0};
     BOOL ok = drawn && UpdateLayeredWindow(p->hwnd, NULL, &position, &size, dc, &origin, 0, &blend, ULW_ALPHA);
@@ -761,10 +1144,248 @@ static void move_pin(win_pin_data_t *p, int x, int y) {
     }
 }
 
-static void pin_status(win_pin_data_t *p, const wchar_t *text) {
+static void pin_status_ms(win_pin_data_t *p, const wchar_t *text, UINT ms) {
     lstrcpynW(p->badge, text, ARRAYSIZE(p->badge));
-    SetTimer(p->hwnd, PIN_BADGE, 900, NULL);
+    if (ms) SetTimer(p->hwnd, PIN_BADGE, ms, NULL);
+    else KillTimer(p->hwnd, PIN_BADGE);
     present_pin(p, p->bounds, p->coarse);
+}
+
+static void pin_status(win_pin_data_t *p, const wchar_t *text) {
+    pin_status_ms(p, text, 900);
+}
+
+static bool is_local_endpoint(const char *url) {
+    return url && (strstr(url, "127.0.0.1") != NULL || strstr(url, "localhost") != NULL);
+}
+
+static void pin_clear_translation(win_pin_data_t *p) {
+    if (p->tr_job) {
+        win_tr_cancel_job(p->tr_job);
+        p->tr_job = NULL;
+    }
+    win_tr_free_plan(p->tr_plan);
+    p->tr_plan = NULL;
+    p->tr_gen++;
+    p->tr_pending_after_ocr = false;
+    p->tr_running = false;
+    p->has_translation = false;
+    p->showing_orig = false;
+    if (p->trans_layout) {
+        if (p->text_layout == p->trans_layout) p->text_layout = p->orig_layout;
+        free(p->trans_layout);
+        p->trans_layout = NULL;
+    }
+    if (p->orig_image.dib) {
+        /* Transfer active bitmap ownership back to p->image and destroy the other copy. */
+        if (p->image.dib == p->trans_image.dib) {
+            if (p->orig_image.dib) DeleteObject(p->orig_image.dib);
+        } else {
+            if (p->trans_image.dib) DeleteObject(p->trans_image.dib);
+        }
+        p->orig_image = (pin_bitmap_t){0};
+        p->trans_image = (pin_bitmap_t){0};
+    }
+}
+
+static void pin_launch_translation(win_pin_data_t *p) {
+    if (!p || !p->orig_layout) return;
+    const pin_bitmap_t *src = p->orig_image.dib ? &p->orig_image : &p->image;
+    if (!src->pixels) return;
+
+    snip_translate_config_t cfg = snip_core_translate_config();
+    if ((!cfg.api_key || !*cfg.api_key) && !is_local_endpoint(cfg.url)) {
+        p->tr_running = false;
+        win_label_t msg;
+        pin_status_ms(p, win_label(msg, "Set API key in Preferences first."), 2200);
+        snip_core_prefs_set_page(5);
+        snip_core_on_action(SNIP_ACTION_OPEN_SETTINGS);
+        return;
+    }
+
+    if (p->tr_job) {
+        win_tr_cancel_job(p->tr_job);
+        p->tr_job = NULL;
+    }
+    win_tr_free_plan(p->tr_plan);
+    p->tr_plan = win_tr_build_plan(src->pixels, src->w, src->h, p->orig_layout);
+    if (!p->tr_plan || !p->tr_plan->block_count) {
+        win_tr_free_plan(p->tr_plan);
+        p->tr_plan = NULL;
+        p->tr_running = false;
+        win_label_t msg;
+        pin_status_ms(p, win_label(msg, "No text was recognized."), 1800);
+        return;
+    }
+
+    if (!p->orig_image.dib) {
+        p->orig_image = p->image;
+        if (!pin_bitmap(&p->trans_image, p->orig_image.w, p->orig_image.h)) {
+            p->orig_image = (pin_bitmap_t){0};
+            win_tr_free_plan(p->tr_plan);
+            p->tr_plan = NULL;
+            p->tr_running = false;
+            return;
+        }
+    }
+    memcpy(p->trans_image.pixels, p->orig_image.pixels,
+           (size_t)p->orig_image.w * (size_t)p->orig_image.h * sizeof(uint32_t));
+    p->showing_orig = false;
+    p->has_translation = false;
+    p->image = p->trans_image;
+    p->tr_gen++;
+    p->tr_running = true;
+
+    win_label_t msg;
+    pin_status_ms(p, win_label(msg, "Translating…"), 0);
+    p->tr_job = win_tr_start_job(p->win->daemon_hwnd, p->hwnd, p->tr_gen, p->tr_plan, &cfg);
+    if (!p->tr_job) {
+        p->tr_running = false;
+        pin_status_ms(p, win_label(msg, "Translation failed"), 2000);
+    }
+}
+
+static void pin_begin_translate(win_pin_data_t *p) {
+    if (!p || p->saving) return;
+    win_label_t msg;
+    if (!win_ocr_installed() && !win_ocr_packed()) {
+        pin_status_ms(p, win_label(msg, "Install OCR in Preferences first."), 2200);
+        return;
+    }
+    snip_translate_config_t cfg = snip_core_translate_config();
+    if ((!cfg.api_key || !*cfg.api_key) && !is_local_endpoint(cfg.url)) {
+        pin_status_ms(p, win_label(msg, "Set API key in Preferences first."), 2200);
+        snip_core_prefs_set_page(5);
+        snip_core_on_action(SNIP_ACTION_OPEN_SETTINGS);
+        return;
+    }
+    if (p->ocr_state == PIN_OCR_DONE && p->orig_layout) {
+        pin_launch_translation(p);
+        return;
+    }
+    p->tr_pending_after_ocr = true;
+    p->tr_running = true;
+    pin_status_ms(p, win_label(msg, "Translating…"), 0);
+    if (p->ocr_state == PIN_OCR_NONE) {
+        p->ocr_state = PIN_OCR_PENDING;
+        win_pin_ocr_pump(p->win);
+    }
+}
+
+static void pin_toggle_translation(win_pin_data_t *p) {
+    if (!p || !p->has_translation || !p->orig_image.dib || !p->trans_image.dib) return;
+    p->showing_orig = !p->showing_orig;
+    pin_clear_sel(p);
+    p->image = p->showing_orig ? p->orig_image : p->trans_image;
+    p->text_layout = p->showing_orig ? p->orig_layout : (p->trans_layout ? p->trans_layout : p->orig_layout);
+    win_label_t msg;
+    pin_status_ms(p, win_label(msg, p->showing_orig ? "Original" : "Translation"), 750);
+}
+
+static void pin_copy_all_translation(win_pin_data_t *p) {
+    if (!p || !p->tr_plan || !p->tr_plan->block_count) return;
+    size_t cap = 4;
+    for (int i = 0; i < p->tr_plan->block_count; ++i) {
+        if (p->tr_plan->blocks[i].dst_wide) cap += (size_t)lstrlenW(p->tr_plan->blocks[i].dst_wide) + 2;
+    }
+    HGLOBAL mem = GlobalAlloc(GMEM_MOVEABLE, cap * sizeof(WCHAR));
+    if (!mem) return;
+    WCHAR *buf = GlobalLock(mem);
+    if (!buf) { GlobalFree(mem); return; }
+    size_t n = 0;
+    for (int i = 0; i < p->tr_plan->block_count; ++i) {
+        const WCHAR *s = p->tr_plan->blocks[i].dst_wide;
+        if (!s || !*s) continue;
+        if (n) { buf[n++] = L'\r'; buf[n++] = L'\n'; }
+        int len = lstrlenW(s);
+        memcpy(buf + n, s, (size_t)len * sizeof(WCHAR));
+        n += (size_t)len;
+    }
+    buf[n] = 0;
+    if (!n) { GlobalUnlock(mem); GlobalFree(mem); return; }
+    bool ok = publish_text(p->hwnd, mem, buf, NULL);
+    win_label_t msg;
+    pin_status(p, win_label(msg, ok ? "Copied" : "Copy failed"));
+}
+
+void win_pin_handle_translate_event(win_context_t *win, win_tr_event_t *ev) {
+    if (!ev) return;
+    win_pin_data_t *p = NULL;
+    if (win) {
+        for (int i = 0; i < win->pin_count; ++i) {
+            if (win->pin_windows[i] == ev->target_pin) {
+                p = pin_data(ev->target_pin);
+                break;
+            }
+        }
+    }
+    if (!p || p->tr_gen != ev->gen) {
+        free(ev->text);
+        free(ev);
+        return;
+    }
+    win_label_t msg;
+    if (ev->block_index >= 0) {
+        if (p->tr_plan && ev->block_index < p->tr_plan->block_count && ev->text && p->orig_image.dib && p->trans_image.dib) {
+            win_tr_block_t *blk = &p->tr_plan->blocks[ev->block_index];
+            bool first_time = !blk->translated;
+            free(blk->dst_wide);
+            blk->dst_wide = ev->text;
+            ev->text = NULL;
+            win_tr_paint_block(p->orig_image.pixels, p->trans_image.dib, p->trans_image.pixels,
+                               p->orig_image.w, p->orig_image.h, p->tr_plan, ev->block_index);
+            if (first_time) p->tr_plan->done_count++;
+            p->has_translation = true;
+            if (!p->showing_orig) p->image = p->trans_image;
+            if (p->tr_plan->done_count < p->tr_plan->block_count) {
+                wchar_t prog[48];
+                wsprintfW(prog, win_label(msg, "Translating %d/%d…"),
+                          p->tr_plan->done_count, p->tr_plan->block_count);
+                pin_status_ms(p, prog, 0);
+            } else {
+                present_pin(p, p->bounds, p->coarse);
+            }
+        }
+        free(ev->text);
+        free(ev);
+        return;
+    }
+
+    /* Job completion event */
+    if (p->tr_job) {
+        win_tr_cancel_job(p->tr_job);
+        p->tr_job = NULL;
+    }
+    p->tr_running = false;
+    if (ev->ok && p->has_translation && p->tr_plan && p->orig_image.dib) {
+        if (p->trans_layout) {
+            if (p->text_layout == p->trans_layout) p->text_layout = NULL;
+            free(p->trans_layout);
+        }
+        p->trans_layout = win_tr_build_layout(p->tr_plan, p->orig_image.w, p->orig_image.h);
+        if (!p->showing_orig) {
+            p->image = p->trans_image;
+            p->text_layout = p->trans_layout ? p->trans_layout : p->orig_layout;
+        }
+        pin_status_ms(p, win_label(msg, "Translated · Tab toggles"), 1800);
+    } else {
+        pin_status_ms(p, win_label(msg, "Translation failed"), 2200);
+    }
+    free(ev);
+}
+
+void win_translate_handle_test_event(win_context_t *win, win_tr_event_t *ev) {
+    (void)win;
+    if (!ev) return;
+    win_label_t msg;
+    if (ev->ok) {
+        WCHAR buf[96];
+        wsprintfW(buf, win_label(msg, "API connected (%d ms)"), ev->elapsed_ms);
+        win_notice(buf, 2600);
+    } else {
+        win_notice(win_label(msg, "API connection failed"), 3200);
+    }
+    free(ev);
 }
 
 static void zoom_pin(win_pin_data_t *p, float z, POINT anchor) {
@@ -793,8 +1414,33 @@ void win_pin_set_top(win_context_t *win, bool top) {
     }
 }
 
+/* Hide all pin borders before taking a desktop capture so aligned pins never leak borders into screenshots. */
+void win_pin_set_borders_hidden(win_context_t *win, bool hidden) {
+    if (g_hide_pin_borders == hidden) return;
+    g_hide_pin_borders = hidden;
+    if (!win || !win->pin_count) return;
+    bool any = false;
+    for (int i = 0; i < win->pin_count; ++i) {
+        HWND hwnd = win->pin_windows[i];
+        if (!IsWindowVisible(hwnd)) continue;
+        win_pin_data_t *p = pin_data(hwnd);
+        if (p) {
+            present_pin(p, p->bounds, false);
+            any = true;
+        }
+    }
+    if (any) {
+        GdiFlush();
+        if (hidden) {
+            DwmFlush();
+            DwmFlush();
+        }
+    }
+}
+
 /* Replace only after the new surface has been accepted by Windows. */
 static bool replace_pin(win_pin_data_t *p, pin_bitmap_t image) {
+    pin_clear_translation(p);
     pin_bitmap_t old = p->image;
     RECT bounds = p->bounds;
     if (old.w != image.w || old.h != image.h) {
@@ -810,6 +1456,7 @@ static bool replace_pin(win_pin_data_t *p, pin_bitmap_t image) {
         return false;
     }
     DeleteObject(old.dib);
+    pin_schedule_ocr(p);
     return true;
 }
 
@@ -895,7 +1542,20 @@ static void edit_pin(win_pin_data_t *p) {
 }
 
 static void free_pin(win_pin_data_t *p) {
-    DeleteObject(p->image.dib);
+    if (p->tr_job) {
+        win_tr_cancel_job(p->tr_job);
+        p->tr_job = NULL;
+    }
+    win_tr_free_plan(p->tr_plan);
+    if (p->orig_layout) free(p->orig_layout);
+    else if (p->text_layout && p->text_layout != p->trans_layout) free(p->text_layout);
+    free(p->trans_layout);
+    if (p->orig_image.dib) {
+        DeleteObject(p->orig_image.dib);
+        if (p->trans_image.dib) DeleteObject(p->trans_image.dib);
+    } else if (p->image.dib) {
+        DeleteObject(p->image.dib);
+    }
     free(p);
 }
 
@@ -904,6 +1564,12 @@ static void pin_command(win_pin_data_t *p, int cmd) {
     win_context_t *win = p->win;
     switch (cmd) {
         case PIN_COPY: {
+            if (p->has_sel && pin_copy_selected_text(p)) break;
+            bool ok = win_clipboard_write_image(win, p->image.pixels, p->image.w, p->image.h, p->image.w);
+            pin_status(p, win_label(text, ok ? "Copied" : "Copy failed"));
+            break;
+        }
+        case PIN_COPY_IMAGE: {
             bool ok = win_clipboard_write_image(win, p->image.pixels, p->image.w, p->image.h, p->image.w);
             pin_status(p, win_label(text, ok ? "Copied" : "Copy failed"));
             break;
@@ -923,6 +1589,9 @@ static void pin_command(win_pin_data_t *p, int cmd) {
             if (!snip_core_pin_ocr(p->image.pixels, p->image.w, p->image.h))
                 pin_status(p, win_label(text, "OCR unavailable"));
             break;
+        case PIN_TRANSLATE: pin_begin_translate(p); break;
+        case PIN_TOGGLE_TR: pin_toggle_translation(p); break;
+        case PIN_COPY_TR: pin_copy_all_translation(p); break;
         case PIN_RESET: zoom_pin(p, 1, (POINT){p->bounds.left, p->bounds.top}); break;
         case PIN_TOP_ALL:
             snip_core_pin_default(!snip_core_settings().pin_top);
@@ -973,12 +1642,25 @@ static void pin_menu(win_pin_data_t *p, POINT point) {
     win_label_t text;
     UINT edit = MF_STRING | (p->saving || snip_core_is_capturing() ? MF_GRAYED : 0);
     snip_settings_t prefs = snip_core_settings();
-    append_pin_key(menu, MF_STRING, PIN_COPY, win_label(text, "Copy"));
+    if (p->has_sel) {
+        append_pin_key(menu, MF_STRING, PIN_COPY, win_label(text, "Copy selected text"));
+        AppendMenuW(menu, MF_STRING, PIN_COPY_IMAGE, win_label(text, "Copy image"));
+    } else {
+        append_pin_key(menu, MF_STRING, PIN_COPY, win_label(text, "Copy"));
+    }
     append_pin_key(menu, MF_STRING | (p->saving ? MF_GRAYED : 0), PIN_SAVE,
                    win_label(text, "Save..."));
     AppendMenuW(menu, edit, PIN_EDIT, win_label(text, "Edit\tSpace"));
-    if (prefs.ocr_enabled) AppendMenuW(menu, MF_STRING, PIN_OCR,
-                                       win_label(text, "Recognize and copy"));
+    if (prefs.ocr_enabled) {
+        AppendMenuW(menu, MF_STRING, PIN_OCR, win_label(text, "Recognize and copy"));
+        AppendMenuW(menu, MF_STRING | (p->tr_running ? MF_GRAYED : 0), PIN_TRANSLATE,
+                    win_label(text, "Translate in place"));
+        if (p->has_translation) {
+            AppendMenuW(menu, MF_STRING, PIN_TOGGLE_TR,
+                        win_label(text, p->showing_orig ? "Show translation\tTab" : "Show original\tTab"));
+            AppendMenuW(menu, MF_STRING, PIN_COPY_TR, win_label(text, "Copy translated text"));
+        }
+    }
     AppendMenuW(menu, MF_SEPARATOR, 0, NULL);
     HMENU transforms = CreatePopupMenu();
     if (transforms) {
@@ -1030,7 +1712,7 @@ static LRESULT CALLBACK pin_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) 
         case WM_PRINTCLIENT: {
             RECT r = p->bounds;
             OffsetRect(&r, -p->view.left, -p->view.top);
-            draw_pin(p, (HDC)wp, r, p->coarse);
+            draw_pin(p, (HDC)wp, r, p->coarse, NULL, 0, 0, 0);
             return 0;
         }
         case WM_ACTIVATE: PostMessageW(hwnd, WM_APP + 1, 0, 0); break;
@@ -1050,18 +1732,65 @@ static LRESULT CALLBACK pin_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) 
         }
         case WM_SETCURSOR: {
             POINT pt;
-            if (LOWORD(lp) != HTCLIENT || (!p->dragging && !GetCursorPos(&pt))) break;
+            if (LOWORD(lp) != HTCLIENT || (!p->dragging && !p->selecting && !GetCursorPos(&pt))) break;
+            if (p->selecting) {
+                SetCursor(LoadCursorW(NULL, IDC_IBEAM));
+                return TRUE;
+            }
             int corner = p->dragging ? p->corner : pin_corner(p, pt);
+            if (!corner && !p->dragging && !(GetKeyState(VK_MENU) < 0) && pin_hit_text(p, pt, NULL)) {
+                SetCursor(LoadCursorW(NULL, IDC_IBEAM));
+                return TRUE;
+            }
             bool nw = corner == (PIN_LEFT | PIN_UP) || corner == (PIN_RIGHT | PIN_DOWN);
             SetCursor(LoadCursorW(NULL, !corner ? IDC_SIZEALL : nw ? IDC_SIZENWSE : IDC_SIZENESW));
             return TRUE;
         }
         case WM_LBUTTONDOWN: {
+            SetForegroundWindow(hwnd);
+            SetFocus(hwnd);
+            POINT at = {(short)LOWORD(lp), (short)HIWORD(lp)};
+            ClientToScreen(hwnd, &at);
+            int corner = pin_corner(p, at);
+            bool alt = (GetKeyState(VK_MENU) < 0);
+            pin_text_pos_t hit = {-1, 0};
+            if (!corner && !alt && pin_hit_text(p, at, &hit)) {
+                DWORD now = GetTickCount();
+                bool rapid = (now - p->last_click_tick) <= GetDoubleClickTime() &&
+                             abs(at.x - p->last_click_pt.x) <= GetSystemMetrics(SM_CXDOUBLECLK) &&
+                             abs(at.y - p->last_click_pt.y) <= GetSystemMetrics(SM_CYDOUBLECLK);
+                p->click_streak = rapid ? (p->click_streak % 3) + 1 : 1;
+                p->last_click_tick = now;
+                p->last_click_pt = at;
+                if (p->click_streak == 2) {
+                    pin_select_word(p, hit);
+                    p->selecting = false;
+                } else if (p->click_streak == 3) {
+                    pin_select_line(p, hit.line);
+                    p->selecting = false;
+                } else {
+                    SetCapture(hwnd);
+                    p->selecting = true;
+                    if ((GetKeyState(VK_SHIFT) < 0) && p->sel_anchor.line >= 0) {
+                        p->sel_active = hit;
+                    } else {
+                        p->sel_anchor = hit;
+                        p->sel_active = hit;
+                    }
+                    p->has_sel = !pin_pos_equal(p->sel_anchor, p->sel_active);
+                }
+                present_pin(p, p->bounds, p->coarse);
+                return 0;
+            }
+            p->click_streak = 0;
+            if (p->has_sel) {
+                pin_clear_sel(p);
+                present_pin(p, p->bounds, p->coarse);
+            }
             SetCapture(hwnd);
             p->dragging = true;
-            p->start = (POINT){(short)LOWORD(lp), (short)HIWORD(lp)};
-            ClientToScreen(hwnd, &p->start);
-            p->corner = pin_corner(p, p->start);
+            p->start = at;
+            p->corner = corner;
             p->start_zoom = p->zoom;
             p->anchor.x = p->corner & PIN_LEFT ? p->bounds.right : p->bounds.left;
             p->anchor.y = p->corner & PIN_UP ? p->bounds.bottom : p->bounds.top;
@@ -1069,6 +1798,21 @@ static LRESULT CALLBACK pin_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) 
         }
         case WM_MOUSEMOVE:
         case WM_LBUTTONUP:
+            if (p->selecting) {
+                POINT at = {(short)LOWORD(lp), (short)HIWORD(lp)};
+                ClientToScreen(hwnd, &at);
+                pin_text_pos_t next = pin_nearest_caret(p, at);
+                if (!pin_pos_equal(next, p->sel_active)) {
+                    p->sel_active = next;
+                    p->has_sel = !pin_pos_equal(p->sel_anchor, p->sel_active);
+                    present_pin(p, p->bounds, p->coarse);
+                }
+                if (msg == WM_LBUTTONUP) {
+                    p->selecting = false;
+                    if (GetCapture() == hwnd) ReleaseCapture();
+                }
+                return 0;
+            }
             if (p->dragging) {
                 POINT at = {(short)LOWORD(lp), (short)HIWORD(lp)};
                 ClientToScreen(hwnd, &at);
@@ -1083,8 +1827,22 @@ static LRESULT CALLBACK pin_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) 
                 if (msg == WM_LBUTTONUP) ReleaseCapture();
             }
             return 0;
-        case WM_CAPTURECHANGED: p->dragging = false; return 0;
-        case WM_LBUTTONDBLCLK: DestroyWindow(hwnd); return 0;
+        case WM_CAPTURECHANGED: p->dragging = false; p->selecting = false; return 0;
+        case WM_LBUTTONDBLCLK: {
+            POINT at = {(short)LOWORD(lp), (short)HIWORD(lp)};
+            ClientToScreen(hwnd, &at);
+            pin_text_pos_t hit = {-1, 0};
+            if (!pin_corner(p, at) && !(GetKeyState(VK_MENU) < 0) && pin_hit_text(p, at, &hit)) {
+                p->click_streak = 2;
+                p->last_click_tick = GetTickCount();
+                p->last_click_pt = at;
+                pin_select_word(p, hit);
+                present_pin(p, p->bounds, p->coarse);
+                return 0;
+            }
+            DestroyWindow(hwnd);
+            return 0;
+        }
         case WM_MOUSEWHEEL: {
             int opacity = (LOWORD(wp) & MK_CONTROL) != 0;
             int delta = p->wheel[opacity] + GET_WHEEL_DELTA_WPARAM(wp);
@@ -1116,8 +1874,19 @@ static LRESULT CALLBACK pin_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) 
             if (GetKeyState(VK_SHIFT) < 0) mods |= SNIP_MOD_SHIFT;
             if (GetKeyState(VK_MENU) < 0) mods |= SNIP_MOD_ALT;
             unsigned cmd = snip_core_pin_key((uint32_t)wp, mods);
-            if (wp == VK_ESCAPE) DestroyWindow(hwnd);
-            else if (wp == VK_SPACE && !mods && !(lp & (1u << 30))) edit_pin(p);
+            if (wp == VK_ESCAPE) {
+                if (p->has_sel) {
+                    pin_clear_sel(p);
+                    present_pin(p, p->bounds, p->coarse);
+                } else {
+                    DestroyWindow(hwnd);
+                }
+            } else if (wp == 'A' && mods == SNIP_MOD_CTRL && p->text_layout && p->text_layout->line_count) {
+                pin_select_all_text(p);
+                present_pin(p, p->bounds, p->coarse);
+            } else if (wp == VK_TAB && !mods && !(lp & (1u << 30)) && p->has_translation) {
+                pin_toggle_translation(p);
+            } else if (wp == VK_SPACE && !mods && !(lp & (1u << 30))) edit_pin(p);
             else if (cmd) pin_command(p, cmd);
             else if (msg == WM_SYSKEYDOWN) break;
             return 0;
@@ -1165,7 +1934,7 @@ static bool present_new_pin(win_context_t *win, int x, int y, pin_bitmap_t image
     if (!cls) {
         WNDCLASSEXW wc = { .cbSize = sizeof(wc), .style = CS_DBLCLKS, .lpfnWndProc = pin_wnd_proc,
                           .hInstance = win->instance, .hCursor = LoadCursorW(NULL, IDC_SIZEALL),
-                          .lpszClassName = L"sniplite_next.pin" };
+                          .lpszClassName = L"zut.pin" };
         cls = RegisterClassExW(&wc);
     }
     win_pin_data_t *p = calloc(1, sizeof(*p));
@@ -1198,7 +1967,7 @@ static bool present_new_pin(win_context_t *win, int x, int y, pin_bitmap_t image
         }
     }
     HWND hwnd = CreateWindowExW((p->topmost ? WS_EX_TOPMOST : 0) | WS_EX_TOOLWINDOW | WS_EX_LAYERED,
-                               MAKEINTATOM(cls), L"sniplite", WS_POPUP, x, y, 1, 1,
+                               MAKEINTATOM(cls), L"zut", WS_POPUP, x, y, 1, 1,
                                NULL, NULL, win->instance, NULL);
     if (!hwnd) {
         free_pin(p);
@@ -1213,6 +1982,7 @@ static bool present_new_pin(win_context_t *win, int x, int y, pin_bitmap_t image
     win->pin_windows[win->pin_count++] = hwnd;
     win->pins_hidden = false;
     ShowWindow(hwnd, SW_SHOWNA);
+    pin_schedule_ocr(p);
     return true;
 }
 
@@ -1239,6 +2009,17 @@ bool win_pin_create(void *ctx, int32_t display_index, snip_rect_t frame, const u
         y += win->slots[display_index].monitor_rect.top;
     }
     return present_new_pin(win, x, y, image, false);
+}
+
+bool win_pin_translate_create(void *ctx, int32_t display_index, snip_rect_t frame, const uint32_t *px,
+                              int32_t w, int32_t h, int32_t stride) {
+    win_context_t *win = ctx;
+    if (!win_pin_create(ctx, display_index, frame, px, w, h, stride)) return false;
+    if (win->pin_count > 0) {
+        win_pin_data_t *p = pin_data(win->pin_windows[win->pin_count - 1]);
+        if (p) pin_begin_translate(p);
+    }
+    return true;
 }
 
 /* Render clipboard text directly into the eventual pin image. */
@@ -1737,7 +2518,7 @@ static void ocr_open(win_context_t *win, win_display_slot_t *slot, snip_rect_t r
     if (!ocr_class) {
         WNDCLASSEXW wc = { .cbSize = sizeof(wc), .style = CS_DROPSHADOW, .lpfnWndProc = ocr_wnd_proc,
                           .hInstance = win->instance, .hCursor = LoadCursorW(NULL, IDC_ARROW),
-                          .lpszClassName = L"sniplite_next.ocr" };
+                          .lpszClassName = L"zut.ocr" };
         ocr_class = RegisterClassExW(&wc);
         if (!ocr_class) return;
     }
@@ -1814,6 +2595,7 @@ void win_ocr_show_result(void *ctx, const char *text, size_t len) {
 /* The guide is outside the selected rectangle. Only the control panel receives
  * input; wheel events continue to reach the original application. */
 static struct {
+    win_context_t *win;
     HWND guide, preview, panel, target;
     DWORD pid;
     snip_long_bar_t bar;
@@ -1821,6 +2603,8 @@ static struct {
     int32_t display;
     RECT area;
     int w, h, thumb_w, thumb_h, quiet, previous, misses;
+    POINT auto_pt;
+    ULONGLONG last_step_ms, last_growth_ms;
     HDC dc;
     HBITMAP dib;
     uint32_t *pixels, *scratch;
@@ -1868,7 +2652,45 @@ void win_long_cancel(void) {
     if (scrolling.dib) DeleteObject(scrolling.dib);
     free(scrolling.scratch);
     snip_core_stitch_cancel();
+    win_pin_set_borders_hidden(scrolling.win, false);
     memset(&scrolling, 0, sizeof(scrolling));
+}
+
+static void long_stop_auto(void) {
+    if (scrolling.panel) {
+        KillTimer(scrolling.panel, 2);
+        KillTimer(scrolling.panel, 3);
+    }
+    if (scrolling.bar.automatic == 2) scrolling.bar.automatic = 1;
+}
+
+static bool long_begin_auto(void) {
+    HWND panel = scrolling.panel;
+    if (!panel || !scrolling.target || !IsWindow(scrolling.target)) return false;
+    RECT r = scrolling.area;
+    int pad_x = max(16, scrolling.w / 6);
+    int pad_y = max(16, scrolling.h / 6);
+    POINT pt = {r.left + scrolling.w / 2, r.top + scrolling.h / 2};
+    POINT cur;
+    if (GetCursorPos(&cur) &&
+        cur.x >= r.left + pad_x && cur.x <= r.right - pad_x &&
+        cur.y >= r.top + pad_y && cur.y <= r.bottom - pad_y &&
+        GetAncestor(WindowFromPoint(cur), GA_ROOT) == scrolling.target) {
+        pt = cur;
+    } else {
+        SetCursorPos(pt.x, pt.y);
+    }
+    if (GetForegroundWindow() != scrolling.target) {
+        SetForegroundWindow(scrolling.target);
+    }
+    if (!SetTimer(panel, 2, 120, NULL)) return false;
+    scrolling.auto_pt = pt;
+    scrolling.misses = 0;
+    scrolling.previous = scrolling.bar.rows;
+    scrolling.last_step_ms = 0;
+    scrolling.last_growth_ms = GetTickCount64();
+    scrolling.bar.automatic = 2;
+    return true;
 }
 
 /* Resume a cancelled Save As without losing rows or grabbing the dialog itself. */
@@ -1878,12 +2700,10 @@ static void long_command(int id) {
     snip_long_bar_t *bar = &scrolling.bar;
     if (id == SNIP_LONG_AUTO) {
         if (bar->automatic == 2) {
-            KillTimer(panel, 2);
-            bar->automatic = 1;
-        } else if (scrolling.target && SetTimer(panel, 2, 1100, NULL)) {
-            scrolling.misses = 0;
-            scrolling.previous = -1;
-            bar->automatic = 2;
+            long_stop_auto();
+        } else {
+            KillTimer(panel, 3);
+            long_begin_auto();
         }
         InvalidateRect(panel, NULL, FALSE);
         return;
@@ -1894,8 +2714,7 @@ static void long_command(int id) {
     }
     scrolling.busy = true;
     long_hotkeys(false);
-    KillTimer(panel, 2);
-    if (bar->automatic == 2) bar->automatic = 1;
+    long_stop_auto();
     ShowWindow(panel, SW_HIDE);
     bool ok = snip_core_stitch_finish(id - 1, scrolling.display, scrolling.region);
     scrolling.busy = false;
@@ -1907,27 +2726,66 @@ static void long_command(int id) {
     }
 }
 
-/* The status area toggles automatic scrolling. Never move the pointer or
- * redirect a wheel step to another window when the user switches tasks. */
+/* Adaptive OS-level wheel scrolling via SendInput (works in Chrome, Edge,
+ * Electron, WeChat, PDF, Office). Immediately yields whenever the user moves
+ * the pointer, clicks, or switches windows. */
 static void long_step(void) {
     snip_long_bar_t *bar = &scrolling.bar;
     if (bar->automatic != 2) return;
-    POINT pt = {scrolling.area.left + scrolling.w / 2, scrolling.area.top + scrolling.h / 2};
+    POINT cur;
+    if (!GetCursorPos(&cur) ||
+        abs(cur.x - scrolling.auto_pt.x) > 14 || abs(cur.y - scrolling.auto_pt.y) > 14 ||
+        (GetAsyncKeyState(VK_LBUTTON) < 0) || (GetAsyncKeyState(VK_RBUTTON) < 0) ||
+        (GetAsyncKeyState(VK_MBUTTON) < 0)) {
+        long_command(SNIP_LONG_AUTO);
+        return;
+    }
+    POINT pt = scrolling.auto_pt;
     HWND child = WindowFromPoint(pt);
-    HWND root = GetAncestor(child, GA_ROOT);
+    HWND root = child ? GetAncestor(child, GA_ROOT) : NULL;
     DWORD pid = 0;
     if (!child || root != scrolling.target || root != GetForegroundWindow() ||
         !GetWindowThreadProcessId(root, &pid) || pid != scrolling.pid || bar->lost || bar->full) {
         long_command(SNIP_LONG_AUTO);
         return;
     }
-    scrolling.misses = scrolling.previous == bar->rows ? scrolling.misses + 1 : 0;
-    scrolling.previous = bar->rows;
-    if (scrolling.misses >= 2 ||
-        !PostMessageW(child, WM_MOUSEWHEEL, MAKEWPARAM(0, -WHEEL_DELTA), MAKELPARAM(pt.x, pt.y))) {
-        long_command(SNIP_LONG_AUTO);
-        if (bar->rows == scrolling.h) bar->automatic = 3;
+    ULONGLONG now = GetTickCount64();
+    if (scrolling.last_step_ms) {
+        ULONGLONG since_step = now - scrolling.last_step_ms;
+        if (since_step < 200) return;
+        /* Let smooth-scroll animations settle before dispatching the next wheel step. */
+        if (now - scrolling.last_growth_ms < 110 && since_step < 520) return;
+        if (bar->rows == scrolling.previous) {
+            scrolling.misses++;
+        } else {
+            scrolling.misses = 0;
+            scrolling.previous = bar->rows;
+        }
+        if (scrolling.misses >= 3) {
+            long_command(SNIP_LONG_AUTO);
+            if (bar->rows == scrolling.h) {
+                bar->automatic = 3;
+                InvalidateRect(scrolling.panel, NULL, FALSE);
+            }
+            return;
+        }
     }
+    int notches = scrolling.h >= 900 ? 4 : scrolling.h >= 480 ? 3 : 2;
+    INPUT input = {0};
+    input.type = INPUT_MOUSE;
+    input.mi.dwFlags = MOUSEEVENTF_WHEEL;
+    input.mi.mouseData = (DWORD)(-notches * WHEEL_DELTA);
+    if (!SendInput(1, &input, sizeof(input))) {
+        if (!PostMessageW(child, WM_MOUSEWHEEL, MAKEWPARAM(0, (SHORT)(-notches * WHEEL_DELTA)), MAKELPARAM(pt.x, pt.y))) {
+            long_command(SNIP_LONG_AUTO);
+            if (bar->rows == scrolling.h) {
+                bar->automatic = 3;
+                InvalidateRect(scrolling.panel, NULL, FALSE);
+            }
+            return;
+        }
+    }
+    scrolling.last_step_ms = now;
 }
 
 /* Refresh only after a successful read. Back off while the page is still. */
@@ -1937,11 +2795,15 @@ static void long_tick(void) {
     snip_core_stitch_feed(scrolling.pixels, scrolling.w);
     snip_long_bar_t *bar = &scrolling.bar;
     snip_core_stitch_bar(bar, -1, -1, NULL);
+    if (bar->rows > old.rows) {
+        scrolling.last_growth_ms = GetTickCount64();
+        if (bar->automatic == 1) KillTimer(scrolling.panel, 3);
+    }
     if (old.rows == bar->rows && old.position == bar->position && old.lost == bar->lost && old.full == bar->full) {
-        if (++scrolling.quiet == 12) SetTimer(scrolling.panel, 1, 120, NULL);
+        if (++scrolling.quiet == 16) SetTimer(scrolling.panel, 1, 100, NULL);
         return;
     }
-    if (scrolling.quiet >= 12) SetTimer(scrolling.panel, 1, 30, NULL);
+    if (scrolling.quiet >= 16) SetTimer(scrolling.panel, 1, 25, NULL);
     scrolling.quiet = 0;
     if (bar->full) KillTimer(scrolling.panel, 1);
     InvalidateRect(scrolling.panel, NULL, FALSE);
@@ -1979,6 +2841,12 @@ static LRESULT CALLBACK long_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     case WM_TIMER:
         if (wp == 1) long_tick();
         if (wp == 2) long_step();
+        if (wp == 3) {
+            KillTimer(hwnd, 3);
+            if (bar->automatic == 1 && !scrolling.busy && !bar->lost && !bar->full) {
+                if (long_begin_auto()) InvalidateRect(hwnd, NULL, FALSE);
+            }
+        }
         return 0;
     case WM_HOTKEY:
         long_command((int)wp);
@@ -2022,7 +2890,7 @@ static LRESULT CALLBACK long_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
 
 static HWND long_window(win_context_t *win, int x, int y, int w, int h, DWORD style) {
     return CreateWindowExW(WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | style,
-                           L"sniplite_next.long_bar", L"", WS_POPUP, x, y, w, h,
+                           L"zut.long_bar", L"", WS_POPUP, x, y, w, h,
                            NULL, NULL, win->instance, NULL);
 }
 
@@ -2035,11 +2903,13 @@ void win_long_capture_start(void *ctx, int32_t display_index, snip_rect_t region
     RECT r = {m.left + region.left, m.top + region.top, m.left + region.right, m.top + region.bottom};
     int w = r.right - r.left, h = r.bottom - r.top;
     if (w < 16 || h < 16 || r.left < m.left || r.top < m.top || r.right > m.right || r.bottom > m.bottom) return;
+    scrolling.win = win;
     scrolling.area = r;
     scrolling.w = w;
     scrolling.h = h;
     scrolling.region = region;
     scrolling.display = display_index;
+    win_pin_set_borders_hidden(win, true);
     BITMAPINFO info = {0};
     info.bmiHeader = (BITMAPINFOHEADER){sizeof(BITMAPINFOHEADER), w, -h, 1, 32, BI_RGB, 0, 0, 0, 0, 0};
     scrolling.dib = CreateDIBSection(NULL, &info, DIB_RGB_COLORS, (void **)&scrolling.pixels, NULL, 0);
@@ -2053,7 +2923,7 @@ void win_long_capture_start(void *ctx, int32_t display_index, snip_rect_t region
     wc.hInstance = win->instance;
     wc.lpfnWndProc = long_proc;
     wc.hCursor = LoadCursorW(NULL, IDC_ARROW);
-    wc.lpszClassName = L"sniplite_next.long_bar";
+    wc.lpszClassName = L"zut.long_bar";
     if (!RegisterClassExW(&wc) && GetLastError() != ERROR_CLASS_ALREADY_EXISTS) goto fail;
 
     POINT center = {r.left + w / 2, r.top + h / 2};
@@ -2100,11 +2970,14 @@ void win_long_capture_start(void *ctx, int32_t display_index, snip_rect_t region
     }
     size_t size = max((size_t)bar->width * bar->height, (size_t)scrolling.thumb_w * scrolling.thumb_h);
     scrolling.scratch = malloc(size * sizeof(uint32_t));
-    if (!scrolling.scratch || !SetTimer(scrolling.panel, 1, 30, NULL)) goto fail;
+    if (!scrolling.scratch || !SetTimer(scrolling.panel, 1, 25, NULL)) goto fail;
     ShowWindow(scrolling.guide, SW_SHOWNA);
     if (scrolling.preview) ShowWindow(scrolling.preview, SW_SHOWNA);
     ShowWindow(scrolling.panel, SW_SHOWNA);
     long_hotkeys(true);
+    if (scrolling.target && scrolling.bar.automatic == 1) {
+        SetTimer(scrolling.panel, 3, 300, NULL);
+    }
     return;
 fail:
     win_long_cancel();
@@ -2125,6 +2998,9 @@ typedef struct {
     WNDPROC edit_proc;
     HFONT apps_font;
     UINT apps_dpi;
+    HWND tr_edits[3];
+    WNDPROC tr_procs[3];
+    int32_t last_tr_preset;
 } win_prefs_canvas_t;
 
 static win_prefs_canvas_t g_prefs;
@@ -2156,7 +3032,7 @@ static void choose_directory(uint32_t action) {
                     win_label_t text;
                     MessageBoxW(info.hwndOwner, win_label(text,
                                 "Could not change the configuration folder. The original file was kept."),
-                                L"sniplite", MB_OK | MB_ICONWARNING);
+                                L"zut", MB_OK | MB_ICONWARNING);
                 }
             } else snip_core_set_output_dir(action == 10, utf8);
         }
@@ -2239,6 +3115,112 @@ static void apps_layout(HWND parent, UINT dpi) {
                  SWP_NOZORDER | SWP_NOACTIVATE | SWP_SHOWWINDOW);
 }
 
+static void tr_reset(void) {
+    snip_translate_config_t cfg = snip_core_translate_config();
+    g_prefs.last_tr_preset = cfg.preset;
+    const char *vals[3] = { cfg.url ? cfg.url : "", cfg.model ? cfg.model : "", cfg.api_key ? cfg.api_key : "" };
+    WCHAR wbuf[512];
+    for (int i = 0; i < 3; ++i) {
+        if (!g_prefs.tr_edits[i]) continue;
+        if (MultiByteToWideChar(CP_UTF8, 0, vals[i], -1, wbuf, ARRAYSIZE(wbuf)))
+            SetWindowTextW(g_prefs.tr_edits[i], wbuf);
+    }
+}
+
+static bool tr_apply(bool notify) {
+    if (!g_prefs.tr_edits[0] || !g_prefs.tr_edits[1] || !g_prefs.tr_edits[2]) return false;
+    WCHAR wbuf[512];
+    char u[512] = {0}, m[128] = {0}, k[512] = {0};
+    GetWindowTextW(g_prefs.tr_edits[0], wbuf, ARRAYSIZE(wbuf));
+    if (!WideCharToMultiByte(CP_UTF8, WC_ERR_INVALID_CHARS, wbuf, -1, u, sizeof(u), NULL, NULL)) return false;
+    GetWindowTextW(g_prefs.tr_edits[1], wbuf, ARRAYSIZE(wbuf));
+    if (!WideCharToMultiByte(CP_UTF8, WC_ERR_INVALID_CHARS, wbuf, -1, m, sizeof(m), NULL, NULL)) return false;
+    GetWindowTextW(g_prefs.tr_edits[2], wbuf, ARRAYSIZE(wbuf));
+    if (!WideCharToMultiByte(CP_UTF8, WC_ERR_INVALID_CHARS, wbuf, -1, k, sizeof(k), NULL, NULL)) return false;
+    if (!snip_core_set_translate_fields(u, m, k)) {
+        MessageBeep(MB_ICONWARNING);
+        return false;
+    }
+    tr_reset();
+    if (notify) {
+        win_label_t text;
+        win_notice(win_label(text, "API settings saved"), 1600);
+    }
+    return true;
+}
+
+static LRESULT CALLBACK tr_edit_proc(HWND hwnd, UINT msg, WPARAM key, LPARAM data) {
+    int idx = 0;
+    for (int i = 0; i < 3; ++i) if (g_prefs.tr_edits[i] == hwnd) { idx = i; break; }
+    if (msg == WM_SETFOCUS) {
+        snip_core_prefs_blur();
+        InvalidateRect(GetParent(hwnd), NULL, FALSE);
+    } else if (msg == WM_CHAR) {
+        if (key == 1) return SendMessageW(hwnd, EM_SETSEL, 0, -1);
+        if (key == VK_TAB) {
+            int next = (idx + ((GetKeyState(VK_SHIFT) < 0) ? 2 : 1)) % 3;
+            if (g_prefs.tr_edits[next]) SetFocus(g_prefs.tr_edits[next]);
+            return 0;
+        }
+        if (key == VK_RETURN) {
+            if (tr_apply(true)) SetFocus(GetParent(hwnd));
+            return 0;
+        }
+        if (key == VK_ESCAPE) {
+            tr_reset();
+            SetFocus(GetParent(hwnd));
+            return 0;
+        }
+    }
+    return CallWindowProcW(g_prefs.tr_procs[idx], hwnd, msg, key, data);
+}
+
+static void tr_layout(HWND parent, UINT dpi) {
+    bool popup = snip_core_prefs_popup_open();
+    if (!g_prefs.apps_font || g_prefs.apps_dpi != dpi) {
+        HFONT font = CreateFontW(-MulDiv(14, dpi, 96), 0, 0, 0, FW_NORMAL, 0, 0, 0, DEFAULT_CHARSET,
+                                 0, 0, CLEARTYPE_QUALITY, 0, L"Segoe UI");
+        if (font) {
+            if (g_prefs.apps) SendMessageW(g_prefs.apps, WM_SETFONT, (WPARAM)font, FALSE);
+            for (int i = 0; i < 3; ++i)
+                if (g_prefs.tr_edits[i]) SendMessageW(g_prefs.tr_edits[i], WM_SETFONT, (WPARAM)font, FALSE);
+            DeleteObject(g_prefs.apps_font);
+            g_prefs.apps_font = font;
+            g_prefs.apps_dpi = dpi;
+        }
+    }
+    int pad = MulDiv(8, dpi, 96), h = MulDiv(20, dpi, 96);
+    bool any_created = false;
+    for (int i = 0; i < 3; ++i) {
+        snip_rect_t r = snip_core_prefs_translate_rect(i);
+        if (r.right <= r.left) {
+            if (g_prefs.tr_edits[i]) {
+                DestroyWindow(g_prefs.tr_edits[i]);
+                g_prefs.tr_edits[i] = NULL;
+                g_prefs.tr_procs[i] = NULL;
+            }
+            continue;
+        }
+        if (!g_prefs.tr_edits[i]) {
+            DWORD style = WS_CHILD | ES_AUTOHSCROLL | (i == 2 ? ES_PASSWORD : 0);
+            g_prefs.tr_edits[i] = CreateWindowExW(0, L"EDIT", NULL, style, 0, 0, 0, 0,
+                                                  parent, NULL, GetModuleHandleW(NULL), NULL);
+            if (!g_prefs.tr_edits[i]) continue;
+            g_prefs.tr_procs[i] = (WNDPROC)SetWindowLongPtrW(g_prefs.tr_edits[i], GWLP_WNDPROC, (LONG_PTR)tr_edit_proc);
+            SendMessageW(g_prefs.tr_edits[i], EM_SETLIMITTEXT, i == 1 ? 127 : 511, 0);
+            if (g_prefs.apps_font) SendMessageW(g_prefs.tr_edits[i], WM_SETFONT, (WPARAM)g_prefs.apps_font, FALSE);
+            any_created = true;
+        }
+        if (popup) {
+            ShowWindow(g_prefs.tr_edits[i], SW_HIDE);
+        } else {
+            SetWindowPos(g_prefs.tr_edits[i], NULL, r.left + pad, (r.top + r.bottom - h) / 2,
+                         r.right - r.left - 2 * pad, h, SWP_NOZORDER | SWP_NOACTIVATE | SWP_SHOWWINDOW);
+        }
+    }
+    if (any_created) tr_reset();
+}
+
 /* Execute OS host actions triggered by Preferences canvas action buttons. */
 static void win_prefs_handle_action(uint32_t act) {
     switch (act) {
@@ -2273,6 +3255,24 @@ static void win_prefs_handle_action(uint32_t act) {
         case 17:
             apps_reset();
             break;
+        case 18:
+            tr_apply(true);
+            break;
+        case 19:
+            tr_reset();
+            break;
+        case 20: {
+            tr_apply(false);
+            snip_translate_config_t tc = snip_core_translate_config();
+            win_label_t text;
+            if ((!tc.api_key || !*tc.api_key) && !is_local_endpoint(tc.url)) {
+                win_notice(win_label(text, "Set API key in Preferences first."), 2200);
+            } else {
+                win_notice(win_label(text, "Testing API…"), 4000);
+                win_tr_test_connection(g_prefs.win->daemon_hwnd, &tc);
+            }
+            break;
+        }
         case 14:
         case 15:
             win_ocr_manage(g_prefs.win, act == 14);
@@ -2325,7 +3325,10 @@ static void win_prefs_render(HWND hwnd, HDC target_dc, bool pulse) {
     snip_rect_t dirty = { 0, 0, w, h };
     bool animating = snip_core_prefs_render(g_prefs.pixels, w, h, scale, win_prefs_now_ms(), pulse ? &dirty : NULL);
 
-    if (!pulse) apps_layout(hwnd, dpi);
+    if (!pulse) {
+        apps_layout(hwnd, dpi);
+        tr_layout(hwnd, dpi);
+    }
     BitBlt(target_dc, dirty.left, dirty.top, dirty.right - dirty.left, dirty.bottom - dirty.top,
            g_prefs.surface, dirty.left, dirty.top, SRCCOPY);
 
@@ -2343,7 +3346,7 @@ static void win_prefs_render(HWND hwnd, HDC target_dc, bool pulse) {
 
 static const wchar_t *prefs_title(void) {
     static win_label_t text;
-    return win_label(text, "sniplite Preferences");
+    return win_label(text, "zut Preferences");
 }
 
 /* Hit-test the current page, including the open popup and scroll offset. */
@@ -2353,6 +3356,7 @@ static void prefs_cursor(int x, int y) {
         case SNIP_CURSOR_HAND: id = IDC_HAND; break;
         case SNIP_CURSOR_TEXT: id = IDC_IBEAM; break;
         case SNIP_CURSOR_HELP: id = IDC_HELP; break;
+        case SNIP_CURSOR_MOVE: id = IDC_SIZEALL; break;
         default: break;
     }
     SetCursor(LoadCursorW(NULL, id));
@@ -2431,14 +3435,21 @@ static LRESULT CALLBACK prefs_wnd_proc(HWND hwnd, UINT msg, WPARAM wparam, LPARA
             int32_t y = (int32_t)(short)HIWORD(lparam);
             TRACKMOUSEEVENT track = { sizeof(track), TME_LEAVE, hwnd, 0 };
             TrackMouseEvent(&track);
-            if (GetCapture() == hwnd) prefs_cursor(x, y);
-            if (snip_core_prefs_hover(x, y)) InvalidateRect(hwnd, NULL, FALSE);
+            if (GetCapture() == hwnd) {
+                prefs_cursor(x, y);
+                snip_core_prefs_mouse(SNIP_POINTER_MOVE, x, y, 0.0f, win_prefs_now_ms());
+                InvalidateRect(hwnd, NULL, FALSE);
+            } else if (snip_core_prefs_hover(x, y)) {
+                InvalidateRect(hwnd, NULL, FALSE);
+            }
             return 0;
         }
         case WM_LBUTTONDOWN: {
             int32_t x = (int32_t)(short)LOWORD(lparam);
             int32_t y = (int32_t)(short)HIWORD(lparam);
-            if (GetFocus() == g_prefs.apps) SetFocus(hwnd);
+            HWND focused = GetFocus();
+            if (focused == g_prefs.apps || focused == g_prefs.tr_edits[0] ||
+                focused == g_prefs.tr_edits[1] || focused == g_prefs.tr_edits[2]) SetFocus(hwnd);
             uint32_t prev_language = snip_core_language();
             uint32_t act = snip_core_prefs_mouse(SNIP_POINTER_DOWN, x, y, 0.0f, win_prefs_now_ms());
             if (prev_language != snip_core_language()) {
@@ -2487,6 +3498,7 @@ static LRESULT CALLBACK prefs_wnd_proc(HWND hwnd, UINT msg, WPARAM wparam, LPARA
             if (GetKeyState(VK_MENU) & 0x8000) mods |= SNIP_MOD_ALT;
             if ((GetKeyState(VK_LWIN) | GetKeyState(VK_RWIN)) & 0x8000) mods |= SNIP_MOD_SUPER;
             if (snip_core_prefs_key((uint32_t)wparam, mods)) {
+                if (snip_core_translate_config().preset != g_prefs.last_tr_preset) tr_reset();
                 win_apply_preferences();
                 InvalidateRect(hwnd, NULL, FALSE);
                 return 0;
@@ -2502,6 +3514,7 @@ static LRESULT CALLBACK prefs_wnd_proc(HWND hwnd, UINT msg, WPARAM wparam, LPARA
             win_apply_preferences();
             ShowWindow(hwnd, SW_HIDE);
             apps_reset();
+            tr_reset();
             if (g_prefs.surface) DeleteDC(g_prefs.surface);
             g_prefs.surface = NULL;
             if (g_prefs.dib) DeleteObject(g_prefs.dib);
@@ -2532,7 +3545,7 @@ void win_settings_show(void *ctx, const snip_pref_schema_t *schema) {
     }
 
     static bool registered = false;
-    const wchar_t *cls = L"sniplite_next.prefs";
+    const wchar_t *cls = L"zut.prefs";
     if (!registered) {
         WNDCLASSEXW wc;
         memset(&wc, 0, sizeof(wc));

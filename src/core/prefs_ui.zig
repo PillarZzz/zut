@@ -13,6 +13,8 @@ const draw = @import("draw.zig");
 const pixel = @import("pixel.zig");
 const config = @import("config.zig");
 const i18n = @import("i18n.zig");
+const icons = @import("icons.zig");
+const toolbar = @import("toolbar.zig");
 const glyphs = @import("prefs_glyphs.zig");
 
 const Rect = types.Rect;
@@ -36,6 +38,9 @@ pub const HostAction = enum(u32) {
     remove_ocr = 15,
     apply_apps = 16,
     reset_apps = 17,
+    apply_translate = 18,
+    reset_translate = 19,
+    test_translate = 20,
 };
 
 // Exact palette computed by pref_palette() in preferences_style.inc.
@@ -90,6 +95,9 @@ const WidgetId = enum(u16) {
     nav_permissions = 17,
     nav_update = 18,
     nav_about = 19,
+    nav_toolbar = 20,
+    // Toolbar customization
+    tb_select_all = 850,
     // General
     lang_combo = 100,
     theme_combo = 101,
@@ -135,11 +143,15 @@ const WidgetId = enum(u16) {
     pick_rgb = 501,
     pick_live = 502,
     pick_jump_keys = 503,
-    // OCR
+    // OCR & Translation
     ocr_enabled = 600,
     ocr_table = 601,
     ocr_install,
     ocr_remove,
+    tr_preset = 610,
+    tr_lang,
+    tr_apply,
+    tr_test,
     // Hotkeys
     hk_slot_0 = 700,
     hk_slot_1 = 701,
@@ -152,11 +164,13 @@ const WidgetId = enum(u16) {
     hk_slot_8 = 708,
     hk_slot_9 = 709,
     hk_slot_10 = 710,
+    hk_slot_11 = 711,
     hk_copy,
     hk_save,
     hk_pin,
     hk_ocr,
     hk_ocr_copy,
+    hk_translate,
     hk_long,
     hk_record,
     hk_gif,
@@ -176,7 +190,7 @@ const WidgetId = enum(u16) {
     hk_spot,
     hk_lens,
     hk_color,
-    hk_fullscreen = 740,
+    hk_fullscreen = 750,
     apps_apply,
     // Update & About
     upd_check = 900,
@@ -211,6 +225,141 @@ const RippleState = struct {
     began_ms: f64 = 0.0,
 };
 
+const NAV_ORDER = [_]u32{ 0, 1, 10, 2, 3, 4, 5, 6, 7, 8, 9 };
+
+fn page_title_id(page: u32) i18n.StringId {
+    return if (page == 10) .page_toolbar else @fromBackingInt(@intCast(@min(page, 9)));
+}
+
+fn page_glyph(page: u32) NavGlyph {
+    return if (page == 10) .toolbar else @fromBackingInt(@intCast(@min(page, 9)));
+}
+
+fn toolbar_slot_label(locale: i18n.Locale, slot: u8) []const u8 {
+    return switch (@as(config.ToolbarSlot, @fromBackingInt(@min(slot, config.TOOLBAR_SLOT_COUNT - 1)))) {
+        .shape => locale.tr(.toolbar_shape),
+        .stroke => locale.tr(.toolbar_stroke),
+        .brush => locale.tr(.toolbar_brush),
+        .mosaic => locale.tr(.mosaic),
+        .text => locale.tr(.text),
+        .number => locale.tr(.number),
+        .spot => locale.tr(.spotlight),
+        .lens => locale.tr(.magnifier),
+        .undo => locale.tr(.undo),
+        .redo => locale.tr(.redo),
+        .long => locale.tr(.long_screenshot),
+        .rec => locale.tr(.record_screen),
+        .ocr => locale.tr(.ocr_text),
+        .ocr_copy => locale.tr(.ocr_copy),
+        .translate => locale.tr(.translate_screenshot),
+        .pin => locale.tr(.pin_clipboard),
+        .save => locale.tr(.save),
+        .close => locale.tr(.toolbar_cancel),
+        .ok => locale.tr(.toolbar_ok),
+    };
+}
+
+fn rubberband(overshoot: f32, dim: f32) f32 {
+    const c: f32 = 0.55;
+    const d = @max(dim, 1.0);
+    return (overshoot * d * c) / (d + c * @abs(overshoot));
+}
+
+fn step_spring(pos: *f32, vel: *f32, target: f32, response: f32, damping: f32, dt: f32) bool {
+    const omega = (2.0 * std.math.pi) / @max(response, 0.05);
+    const k = omega * omega;
+    const c = 2.0 * damping * omega;
+    var rem = std.math.clamp(dt, 0.001, 0.05);
+    while (rem > 0.0001) {
+        const h = @min(rem, 0.004);
+        const acc = -k * (pos.* - target) - c * vel.*;
+        vel.* += acc * h;
+        pos.* += vel.* * h;
+        rem -= h;
+    }
+    if (@abs(pos.* - target) < 0.12 and @abs(vel.*) < 1.0) {
+        pos.* = target;
+        vel.* = 0.0;
+        return false;
+    }
+    return true;
+}
+
+const ToolbarGrid = struct {
+    x: i32 = 0,
+    top_content: i32 = 0,
+    card_w: i32 = 220,
+    card_h: i32 = 42,
+    col_gap: i32 = 10,
+    row_gap: i32 = 8,
+    pane_w: i32 = 460,
+
+    fn cell_x(self: ToolbarGrid, pos: usize) f32 {
+        const col: i32 = @intCast(pos % 2);
+        return @floatFromInt(self.x + col * (self.card_w + self.col_gap));
+    }
+
+    fn cell_y(self: ToolbarGrid, pos: usize) f32 {
+        const row: i32 = @intCast(pos / 2);
+        return @floatFromInt(self.top_content + row * (self.card_h + self.row_gap));
+    }
+
+    fn cell_rect_screen(self: ToolbarGrid, pos: usize, scroll_y: i32) Rect {
+        const cx: i32 = @intFromFloat(@round(self.cell_x(pos)));
+        const cy: i32 = @as(i32, @intFromFloat(@round(self.cell_y(pos)))) - scroll_y;
+        return .{ .left = cx, .top = cy, .right = cx + self.card_w, .bottom = cy + self.card_h };
+    }
+
+    fn total_height(self: ToolbarGrid) i32 {
+        const rows: i32 = (config.TOOLBAR_SLOT_COUNT + 1) / 2;
+        return rows * self.card_h + (rows - 1) * self.row_gap;
+    }
+
+    fn pos_from_center(self: ToolbarGrid, cx: f32, cy_content: f32) usize {
+        const stride_x: f32 = @floatFromInt(@max(1, self.card_w + self.col_gap));
+        const stride_y: f32 = @floatFromInt(@max(1, self.card_h + self.row_gap));
+        const fx = (cx - @as(f32, @floatFromInt(self.x))) / stride_x;
+        const fy = (cy_content - @as(f32, @floatFromInt(self.top_content))) / stride_y;
+        const col: usize = if (fx >= 0.5) 1 else 0;
+        const max_row: i32 = (config.TOOLBAR_SLOT_COUNT + 1) / 2 - 1;
+        const row: usize = @intCast(std.math.clamp(@as(i32, @intFromFloat(@floor(fy))), 0, max_row));
+        return @min(row * 2 + col, config.TOOLBAR_SLOT_COUNT - 1);
+    }
+};
+
+const ToolbarDragState = struct {
+    initialized: bool = false,
+    layout_x: i32 = 0,
+    layout_w: i32 = 0,
+    layout_scale: f32 = 0.0,
+    anim_x: [config.TOOLBAR_SLOT_COUNT]f32 = @splat(0.0),
+    anim_y: [config.TOOLBAR_SLOT_COUNT]f32 = @splat(0.0),
+    vel_x: [config.TOOLBAR_SLOT_COUNT]f32 = @splat(0.0),
+    vel_y: [config.TOOLBAR_SLOT_COUNT]f32 = @splat(0.0),
+    lift: [config.TOOLBAR_SLOT_COUNT]f32 = @splat(0.0),
+    lift_v: [config.TOOLBAR_SLOT_COUNT]f32 = @splat(0.0),
+    hovered_slot: i8 = -1,
+    hovered_on_check: bool = false,
+    hovered_on_grip: bool = false,
+    pressed_slot: i8 = -1,
+    pressed_on_check: bool = false,
+    pressed_on_grip: bool = false,
+    dragging_slot: i8 = -1,
+    press_x: f32 = 0.0,
+    press_y: f32 = 0.0,
+    grab_dx: f32 = 0.0,
+    grab_dy: f32 = 0.0,
+    ptr_x: f32 = 0.0,
+    ptr_y: f32 = 0.0,
+    prev_ptr_x: f32 = 0.0,
+    prev_ptr_y: f32 = 0.0,
+    prev_ptr_ms: f64 = 0.0,
+    ptr_vx: f32 = 0.0,
+    ptr_vy: f32 = 0.0,
+    reordered: bool = false,
+    last_frame_ms: f64 = 0.0,
+};
+
 // Complete state for the shared custom-drawn Preferences canvas.
 pub const PrefsUi = struct {
     active_page: u32 = 0,
@@ -243,6 +392,10 @@ pub const PrefsUi = struct {
     last_scale: f32 = 1.0,
     permission_rect: Rect = .{},
     apps_rect: Rect = .{},
+    tr_rects: [3]Rect = @splat(.{}),
+    tb_preview_rect: Rect = .{},
+    tb_grid: ToolbarGrid = .{},
+    tb_drag: ToolbarDragState = .{},
     update: @import("update.zig").State = .{},
     // push() writes each slot before advancing the readable prefix.
     widgets: [96]Widget = undefined,
@@ -264,12 +417,18 @@ pub const PrefsUi = struct {
         self.editing_rate = false;
         self.hotkey_conflict = false;
         self.hotkey_reserved = false;
+        self.tb_drag.hovered_slot = -1;
+        self.tb_drag.hovered_on_check = false;
+        self.tb_drag.hovered_on_grip = false;
+        self.tb_drag.pressed_slot = -1;
+        self.tb_drag.dragging_slot = -1;
     }
 
     // Switch active page and reset scroll/dropdown state.
     pub fn set_page(self: *PrefsUi, page_index: u32) void {
-        self.active_page = @min(page_index, 9);
+        self.active_page = @min(page_index, 10);
         self.scroll_y = 0;
+        self.tb_drag.initialized = false;
         self.blur();
     }
 
@@ -289,22 +448,24 @@ pub const PrefsUi = struct {
         self.widget_count = 0;
         self.permission_rect = .{};
         self.apps_rect = .{};
+        self.tr_rects = @splat(.{});
+        self.tb_preview_rect = .{};
 
         const locale = i18n.Locale{ .language = cfg.active_language() };
         self.choice_count = 0;
         const rail_w = @min(dip(scale, 146), @max(dip(scale, 84), @divTrunc(width, 4)));
         const nav_pad_x = dip(scale, 6);
-        const nav_h = @min(dip(scale, 39), @max(1, @divTrunc(height - dip(scale, 12), if (self.include_permissions_page) @as(i32, 10) else 9)));
+        const nav_h = @min(dip(scale, 39), @max(1, @divTrunc(height - dip(scale, 12), if (self.include_permissions_page) @as(i32, 11) else 10)));
 
         var ny = dip(scale, 6);
-        for (0..10) |page| {
+        for (NAV_ORDER) |page| {
             if (page == 7 and !self.include_permissions_page) continue;
             self.push(.{
                 .kind = .nav,
                 .id = @fromBackingInt(@intCast(@backingInt(WidgetId.nav_general) + page)),
                 .rect = .{ .left = nav_pad_x, .top = ny, .right = rail_w - nav_pad_x, .bottom = ny + nav_h },
-                .label = std.mem.span(i18n.text(cfg.active_language(), @fromBackingInt(@intCast(page)))),
-                .glyph = @fromBackingInt(@intCast(page)),
+                .label = locale.tr(page_title_id(page)),
+                .glyph = page_glyph(page),
                 .selected = self.active_page == page,
                 .in_rail = true,
             });
@@ -323,7 +484,7 @@ pub const PrefsUi = struct {
         var y = dip(scale, 18) - self.scroll_y;
 
         // Page title (23pt semibold).
-        const page_title = std.mem.span(i18n.text(cfg.active_language(), @fromBackingInt(@intCast(self.active_page))));
+        const page_title = locale.tr(page_title_id(self.active_page));
         self.push(.{
             .kind = .title,
             .rect = .{ .left = x0, .top = y, .right = x0 + pane_w, .bottom = y + dip(scale, 36) },
@@ -333,7 +494,7 @@ pub const PrefsUi = struct {
 
         const output_opts = [_][]const u8{ "SDR", "HDR (PNG)" };
         const image_opts = [_][]const u8{ "PNG", "JPG" };
-        const name_opts = [_][]const u8{ "sniplite_yyyy-MM-dd_HH-mm-ss", "sniplite_yyyyMMdd_HHmmss", "Screenshot_yyyy-MM-dd_HH-mm-ss", "Screenshot_yyyyMMdd_HHmmss", "yyyy-MM-dd_HH-mm-ss", "yyyyMMdd_HHmmss", "yyyyMMddHHmmss" };
+        const name_opts = [_][]const u8{ "zut_yyyy-MM-dd_HH-mm-ss", "zut_yyyyMMdd_HHmmss", "Screenshot_yyyy-MM-dd_HH-mm-ss", "Screenshot_yyyyMMdd_HHmmss", "yyyy-MM-dd_HH-mm-ss", "yyyyMMdd_HHmmss", "yyyyMMddHHmmss" };
         const fmt_opts = [_][]const u8{ "MP4 (H.264)", "GIF", "WMV (WMV9)" };
         const fps_opts: [config.RECORD_FPS.len][]const u8 = comptime blk: {
             var opts: [config.RECORD_FPS.len][]const u8 = undefined;
@@ -457,11 +618,43 @@ pub const PrefsUi = struct {
                 y += dip(scale, 6);
                 self.add_check(x0, &y, pane_w, row_h, gap, .ocr_enabled, locale.tr(.enable_ocr_recognition_and_quick), cfg.ocr_enabled);
                 self.add_check(x0, &y, pane_w, row_h, gap, .ocr_table, locale.tr(.preserve_table_columns_automatically_tab), cfg.ocr_preserve_table);
+
+                y += dip(scale, 12);
+                self.add_heading_help(platform, x0, &y, pane_w, scale, locale.tr(.translate_section), locale.tr(.translate_hint));
+                const preset_opts = comptime blk: {
+                    var opts: [config.TRANSLATE_PRESETS.len][]const u8 = undefined;
+                    for (config.TRANSLATE_PRESETS, 0..) |p, idx| opts[idx] = p.label;
+                    break :blk opts;
+                };
+                self.add_combo(x0, &y, split, field_w, row_h, gap, .tr_preset, locale.tr(.translate_preset_label), &preset_opts, @intCast(std.math.clamp(cfg.translate_preset, 0, @as(i32, @intCast(preset_opts.len - 1)))));
+                const lang_first = self.choice_count;
+                self.choice_labels[self.choice_count] = locale.tr(.translate_lang_auto);
+                self.choice_count += 1;
+                const fixed_langs = [_][]const u8{ "简体中文", "English", "日本語", "한국어", "繁體中文" };
+                for (fixed_langs) |fl| {
+                    self.choice_labels[self.choice_count] = fl;
+                    self.choice_count += 1;
+                }
+                const tr_lang_opts = self.choice_labels[lang_first..self.choice_count];
+                self.add_combo(x0, &y, split, field_w, row_h, gap, .tr_lang, locale.tr(.translate_lang_label), tr_lang_opts, @intCast(std.math.clamp(cfg.translate_lang, 0, @as(i32, @intCast(tr_lang_opts.len - 1)))));
+
+                const field_labels = [_]i18n.StringId{ .translate_url_label, .translate_model_label, .translate_key_label };
+                for (field_labels, 0..) |lid, fi| {
+                    self.push(.{
+                        .kind = .text,
+                        .rect = .{ .left = x0, .top = y, .right = x0 + split - gap, .bottom = y + row_h },
+                        .label = locale.tr(lid),
+                    });
+                    self.tr_rects[fi] = .{ .left = x0 + split, .top = y, .right = x0 + split + field_w, .bottom = y + row_h };
+                    y += row_h + gap;
+                }
+                y += dip(scale, 4);
+                self.add_button_pair(x0, &y, pane_w, row_h, gap, scale, .tr_apply, locale.tr(.translate_save), .tr_test, locale.tr(.translate_test));
             },
             6 => {
                 // PG_HOTKEYS
                 self.add_heading_help(platform, x0, &y, pane_w, scale, locale.tr(.global_hotkeys), locale.tr(.click_to_record_esc_or));
-                const hk_labels: [config.HOTKEY_COUNT]i18n.StringId = .{ .page_capture, .capture_and_copy, .save_full_screen, .pin_clipboard, .toggle_pins, .color_picker, .record_screen, .ocr_text, .ocr_copy, .long_screenshot, .save_active_window };
+                const hk_labels: [config.HOTKEY_COUNT]i18n.StringId = .{ .page_capture, .capture_and_copy, .save_full_screen, .pin_clipboard, .toggle_pins, .color_picker, .record_screen, .ocr_text, .ocr_copy, .long_screenshot, .save_active_window, .translate_screenshot };
                 for (0..config.HOTKEY_COUNT + config.EDITOR_COUNT) |row| {
                     // Preserve the 1.x display order without changing persisted slot numbers.
                     const i = switch (row) {
@@ -560,6 +753,49 @@ pub const PrefsUi = struct {
                 y += dip(scale, 10);
                 self.add_button(x0, &y, btn_w, row_h, gap, .about_github, locale.tr(.open_github_repository));
             },
+            10 => {
+                // PG_TOOLBAR ("功能选择")
+                self.add_text(x0, &y, pane_w, scale, locale.tr(.toolbar_hint));
+                y += dip(scale, 8);
+                self.add_heading(x0, &y, pane_w, scale, locale.tr(.toolbar_preview));
+                const prev_h = dip(scale, 50);
+                self.tb_preview_rect = .{ .left = x0, .top = y, .right = x0 + pane_w, .bottom = y + prev_h };
+                y += prev_h + dip(scale, 14);
+                self.add_heading(x0, &y, pane_w, scale, locale.tr(.toolbar_modules));
+
+                const col_gap = dip(scale, 10);
+                const row_gap = dip(scale, 8);
+                const card_w = @max(dip(scale, 110), @divTrunc(pane_w - col_gap, 2));
+                const card_h = dip(scale, 42);
+                self.tb_grid = .{
+                    .x = x0,
+                    .top_content = y + self.scroll_y,
+                    .card_w = card_w,
+                    .card_h = card_h,
+                    .col_gap = col_gap,
+                    .row_gap = row_gap,
+                    .pane_w = pane_w,
+                };
+                if (!self.tb_drag.initialized or self.tb_drag.layout_x != x0 or
+                    self.tb_drag.layout_w != pane_w or self.tb_drag.layout_scale != scale)
+                {
+                    for (cfg.toolbar_order, 0..) |slot, pos| {
+                        if (slot >= config.TOOLBAR_SLOT_COUNT) continue;
+                        self.tb_drag.anim_x[slot] = self.tb_grid.cell_x(pos);
+                        self.tb_drag.anim_y[slot] = self.tb_grid.cell_y(pos);
+                        self.tb_drag.vel_x[slot] = 0.0;
+                        self.tb_drag.vel_y[slot] = 0.0;
+                        self.tb_drag.lift[slot] = 0.0;
+                        self.tb_drag.lift_v[slot] = 0.0;
+                    }
+                    self.tb_drag.initialized = true;
+                    self.tb_drag.layout_x = x0;
+                    self.tb_drag.layout_w = pane_w;
+                    self.tb_drag.layout_scale = scale;
+                }
+                y += self.tb_grid.total_height() + dip(scale, 16);
+                self.add_button_pair(x0, &y, pane_w, row_h, 0, scale, .tb_select_all, locale.tr(.toolbar_select_all), .restore_defaults, locale.tr(.restore_defaults));
+            },
             else => {},
         }
 
@@ -582,6 +818,16 @@ pub const PrefsUi = struct {
             if (!self.apps_rect.is_empty()) {
                 self.apps_rect.top += delta;
                 self.apps_rect.bottom += delta;
+            }
+            if (!self.tb_preview_rect.is_empty()) {
+                self.tb_preview_rect.top += delta;
+                self.tb_preview_rect.bottom += delta;
+            }
+            for (&self.tr_rects) |*tr| {
+                if (!tr.is_empty()) {
+                    tr.top += delta;
+                    tr.bottom += delta;
+                }
             }
             self.scroll_y = clipped;
         }
@@ -798,8 +1044,99 @@ pub const PrefsUi = struct {
         return null;
     }
 
+    fn tb_card_rect_screen(self: *const PrefsUi, slot: usize) Rect {
+        const ax: i32 = @intFromFloat(@round(self.tb_drag.anim_x[slot]));
+        const ay: i32 = @as(i32, @intFromFloat(@round(self.tb_drag.anim_y[slot]))) - self.scroll_y;
+        return .{ .left = ax, .top = ay, .right = ax + self.tb_grid.card_w, .bottom = ay + self.tb_grid.card_h };
+    }
+
+    fn tb_hit_card(self: *const PrefsUi, x: i32, y: i32) ?u8 {
+        if (self.active_page != 10 or !self.tb_drag.initialized) return null;
+        for (0..config.TOOLBAR_SLOT_COUNT) |s| {
+            if (self.tb_card_rect_screen(s).contains(x, y)) return @intCast(s);
+        }
+        return null;
+    }
+
+    fn tb_slot_pos(cfg: *const config.Config, slot: u8) ?usize {
+        for (cfg.toolbar_order, 0..) |s, pos| {
+            if (s == slot) return pos;
+        }
+        return null;
+    }
+
+    fn tb_update_drag_pos(self: *PrefsUi, cfg: *config.Config, x: i32, y: i32) void {
+        if (self.tb_drag.dragging_slot < 0) return;
+        const slot: usize = @intCast(self.tb_drag.dragging_slot);
+        const fx: f32 = @floatFromInt(x);
+        const fy: f32 = @floatFromInt(y);
+        const scroll_f: f32 = @floatFromInt(self.scroll_y);
+
+        const raw_x = fx - self.tb_drag.grab_dx;
+        const raw_y = fy + scroll_f - self.tb_drag.grab_dy;
+
+        const min_x: f32 = @floatFromInt(self.tb_grid.x);
+        const max_x: f32 = @floatFromInt(self.tb_grid.x + self.tb_grid.pane_w - self.tb_grid.card_w);
+        const min_y: f32 = @floatFromInt(self.tb_grid.top_content);
+        const max_y: f32 = @floatFromInt(self.tb_grid.top_content + self.tb_grid.total_height() - self.tb_grid.card_h);
+
+        const card_wf: f32 = @floatFromInt(@max(1, self.tb_grid.card_w));
+        const card_hf: f32 = @floatFromInt(@max(1, self.tb_grid.card_h));
+
+        const clamped_x = if (raw_x < min_x)
+            min_x + rubberband(raw_x - min_x, card_wf * 0.8)
+        else if (raw_x > max_x)
+            max_x + rubberband(raw_x - max_x, card_wf * 0.8)
+        else
+            raw_x;
+        const clamped_y = if (raw_y < min_y)
+            min_y + rubberband(raw_y - min_y, card_hf * 1.4)
+        else if (raw_y > max_y)
+            max_y + rubberband(raw_y - max_y, card_hf * 1.4)
+        else
+            raw_y;
+
+        self.tb_drag.anim_x[slot] = clamped_x;
+        self.tb_drag.anim_y[slot] = clamped_y;
+
+        const cx = clamped_x + card_wf * 0.5;
+        const cy = clamped_y + card_hf * 0.5;
+        const target_pos = self.tb_grid.pos_from_center(cx, cy);
+        if (tb_slot_pos(cfg, @intCast(slot))) |cur_pos| {
+            if (cur_pos != target_pos) {
+                if (cfg.move_toolbar_slot(cur_pos, target_pos)) {
+                    self.tb_drag.reordered = true;
+                }
+            }
+        }
+    }
+
+    pub fn tb_is_animating(self: *const PrefsUi, cfg: *const config.Config) bool {
+        if (self.active_page != 10 or !self.tb_drag.initialized) return false;
+        if (self.tb_drag.dragging_slot >= 0) return true;
+        for (cfg.toolbar_order, 0..) |slot, pos| {
+            if (slot >= config.TOOLBAR_SLOT_COUNT) continue;
+            if (self.tb_drag.lift[slot] > 0.004 or @abs(self.tb_drag.lift_v[slot]) > 0.02) return true;
+            if (@abs(self.tb_drag.anim_x[slot] - self.tb_grid.cell_x(pos)) > 0.15 or
+                @abs(self.tb_drag.anim_y[slot] - self.tb_grid.cell_y(pos)) > 0.15 or
+                @abs(self.tb_drag.vel_x[slot]) > 1.0 or @abs(self.tb_drag.vel_y[slot]) > 1.0)
+            {
+                return true;
+            }
+        }
+        return false;
+    }
+
     pub fn cursor_at(self: *const PrefsUi, x: i32, y: i32) types.Cursor {
         if (self.dragging_scroll or (self.max_scroll > 0 and x >= self.last_width - dip(self.last_scale, 17))) return .arrow;
+        if (self.active_page == 10) {
+            if (self.tb_drag.dragging_slot >= 0) return .move;
+            if (self.tb_hit_card(x, y)) |slot| {
+                const r = self.tb_card_rect_screen(slot);
+                if (x >= r.right - dip(self.last_scale, 32)) return .move;
+                return .hand;
+            }
+        }
         if (self.open_combo_id != .none) {
             for (self.widgets[0..self.widget_count]) |*w| {
                 if (w.id == self.open_combo_id and self.combo_popup_rect(w).contains(x, y)) return .arrow;
@@ -846,7 +1183,105 @@ pub const PrefsUi = struct {
             self.hovered_help_idx = -1;
             const delta: i32 = @intFromFloat(@round(-wheel_y * 24.0 * self.last_scale));
             self.scroll_y = @max(0, @min(self.scroll_y + delta, self.max_scroll));
+            if (self.active_page == 10 and self.tb_drag.dragging_slot >= 0) {
+                self.tb_update_drag_pos(cfg, @intFromFloat(@round(self.tb_drag.ptr_x)), @intFromFloat(@round(self.tb_drag.ptr_y)));
+            }
             return .none;
+        }
+
+        // Apple-style interactive toolbar module grid on page 10 ("功能选择").
+        if (self.active_page == 10 and self.tb_drag.initialized) {
+            const fx: f32 = @floatFromInt(x);
+            const fy: f32 = @floatFromInt(y);
+            if (kind == .move) {
+                self.tb_drag.ptr_x = fx;
+                self.tb_drag.ptr_y = fy;
+                if (self.tb_drag.pressed_slot >= 0) {
+                    const dt_ms = now_ms - self.tb_drag.prev_ptr_ms;
+                    if (dt_ms >= 2.0 and dt_ms <= 120.0) {
+                        const dt_s: f32 = @floatCast(dt_ms / 1000.0);
+                        const vx = std.math.clamp((fx - self.tb_drag.prev_ptr_x) / dt_s, -1800.0, 1800.0);
+                        const vy = std.math.clamp((fy - self.tb_drag.prev_ptr_y) / dt_s, -1800.0, 1800.0);
+                        self.tb_drag.ptr_vx = self.tb_drag.ptr_vx * 0.45 + vx * 0.55;
+                        self.tb_drag.ptr_vy = self.tb_drag.ptr_vy * 0.45 + vy * 0.55;
+                    }
+                    self.tb_drag.prev_ptr_x = fx;
+                    self.tb_drag.prev_ptr_y = fy;
+                    self.tb_drag.prev_ptr_ms = now_ms;
+
+                    if (self.tb_drag.dragging_slot < 0 and !self.tb_drag.pressed_on_check) {
+                        const dx = fx - self.tb_drag.press_x;
+                        const dy = fy - self.tb_drag.press_y;
+                        const thresh = 5.0 * self.last_scale;
+                        if (dx * dx + dy * dy >= thresh * thresh) {
+                            self.tb_drag.dragging_slot = self.tb_drag.pressed_slot;
+                            self.tb_drag.reordered = false;
+                        }
+                    }
+                    if (self.tb_drag.dragging_slot >= 0) {
+                        self.tb_update_drag_pos(cfg, x, y);
+                        return .none;
+                    }
+                } else {
+                    self.tb_drag.hovered_slot = -1;
+                    self.tb_drag.hovered_on_check = false;
+                    self.tb_drag.hovered_on_grip = false;
+                    if (self.tb_hit_card(x, y)) |slot| {
+                        const r = self.tb_card_rect_screen(slot);
+                        self.tb_drag.hovered_slot = @intCast(slot);
+                        self.tb_drag.hovered_on_check = (x < r.left + dip(self.last_scale, 38));
+                        self.tb_drag.hovered_on_grip = (x >= r.right - dip(self.last_scale, 32));
+                    }
+                }
+            } else if (kind == .up) {
+                if (self.tb_drag.dragging_slot >= 0) {
+                    const slot: usize = @intCast(self.tb_drag.dragging_slot);
+                    // Apple velocity handoff (§5): pass release velocity to the landing spring.
+                    self.tb_drag.vel_x[slot] = std.math.clamp(self.tb_drag.ptr_vx * 0.45, -900.0, 900.0);
+                    self.tb_drag.vel_y[slot] = std.math.clamp(self.tb_drag.ptr_vy * 0.45, -900.0, 900.0);
+                    if (self.tb_drag.reordered) out_config_changed.* = true;
+                    self.tb_drag.dragging_slot = -1;
+                    self.tb_drag.pressed_slot = -1;
+                    self.tb_drag.reordered = false;
+                    self.tb_drag.hovered_slot = if (self.tb_hit_card(x, y)) |hs| @intCast(hs) else -1;
+                    return .none;
+                }
+                if (self.tb_drag.pressed_slot >= 0) {
+                    const slot: u8 = @intCast(self.tb_drag.pressed_slot);
+                    const r = self.tb_card_rect_screen(slot).inflate(dip(self.last_scale, 8));
+                    if (r.contains(x, y)) {
+                        if (cfg.toggle_toolbar_slot(slot)) out_config_changed.* = true;
+                    }
+                    self.tb_drag.pressed_slot = -1;
+                    return .none;
+                }
+            } else if (kind == .down) {
+                if (self.tb_hit_card(x, y)) |slot| {
+                    const r = self.tb_card_rect_screen(slot);
+                    self.hovered_help_idx = -1;
+                    self.tb_drag.pressed_slot = @intCast(slot);
+                    self.tb_drag.pressed_on_check = (x < r.left + dip(self.last_scale, 38));
+                    self.tb_drag.pressed_on_grip = (x >= r.right - dip(self.last_scale, 32));
+                    self.tb_drag.press_x = fx;
+                    self.tb_drag.press_y = fy;
+                    self.tb_drag.ptr_x = fx;
+                    self.tb_drag.ptr_y = fy;
+                    self.tb_drag.prev_ptr_x = fx;
+                    self.tb_drag.prev_ptr_y = fy;
+                    self.tb_drag.prev_ptr_ms = now_ms;
+                    self.tb_drag.ptr_vx = 0.0;
+                    self.tb_drag.ptr_vy = 0.0;
+                    self.tb_drag.grab_dx = fx - self.tb_drag.anim_x[slot];
+                    self.tb_drag.grab_dy = fy - (self.tb_drag.anim_y[slot] - @as(f32, @floatFromInt(self.scroll_y)));
+                    self.tb_drag.reordered = false;
+                    if (self.tb_drag.pressed_on_grip) {
+                        // Instant lift on drag-handle press (§1 kill latency).
+                        self.tb_drag.dragging_slot = @intCast(slot);
+                        self.tb_drag.lift_v[slot] = 4.5;
+                    }
+                    return .none;
+                }
+            }
         }
 
         // If a dropdown popup is open, intercept hover/click inside it first.
@@ -870,11 +1305,12 @@ pub const PrefsUi = struct {
                         return .none;
                     }
                     if (kind == .down) {
-                        self.apply_combo_choice(cfg, w.id, @intCast(row));
+                        const chosen = w.id;
+                        self.apply_combo_choice(cfg, chosen, @intCast(row));
                         self.open_combo_id = .none;
                         self.hovered_combo_row = -1;
                         out_config_changed.* = true;
-                        return .none;
+                        return if (chosen == .tr_preset) .reset_translate else .none;
                     }
                 } else {
                     self.hovered_combo_row = -1;
@@ -1091,6 +1527,8 @@ pub const PrefsUi = struct {
             .rec_audio => cfg.rec_audio = @intCast(@min(idx, 3)),
             .rec_fps => cfg.rec_fps_index = @min(idx, config.RECORD_FPS.len - 1),
             .rec_quality => cfg.rec_quality = @fromBackingInt(@intCast(@as(i32, @intCast(@min(idx, 3))))),
+            .tr_preset => cfg.apply_translate_preset(idx),
+            .tr_lang => cfg.translate_lang = @intCast(@min(idx, 5)),
             else => {},
         }
     }
@@ -1114,9 +1552,17 @@ pub const PrefsUi = struct {
             .upd_manual => return .manual_update,
             .about_github => return .open_github,
             .apps_apply => return .apply_apps,
+            .tr_apply => return .apply_translate,
+            .tr_test => return .test_translate,
+            .tb_select_all => {
+                cfg.select_all_toolbar_slots();
+                out_changed.* = true;
+                return .none;
+            },
             .restore_defaults => {
                 cfg.restore_page_defaults(self.active_page);
                 out_changed.* = true;
+                if (self.active_page == 5) return .reset_translate;
                 if (self.active_page == 6) return .reset_apps;
                 return .none;
             },
@@ -1154,9 +1600,13 @@ pub const PrefsUi = struct {
     ) bool {
         if (width <= 0 or height <= 0) return false;
         const full = Rect{ .right = width, .bottom = height };
+        const rail_w = @min(dip(scale, 146), @max(dip(scale, 84), @divTrunc(width, 4)));
+        const tb_anim_before = self.tb_is_animating(cfg);
         var clip = full;
         if (pulse) |dirty| {
-            if (self.ripple.active and self.last_width == width and self.last_height == height and self.last_scale == scale) {
+            if (tb_anim_before and self.last_width == width and self.last_height == height and self.last_scale == scale) {
+                clip = .{ .left = rail_w, .top = 0, .right = width, .bottom = height };
+            } else if (self.ripple.active and self.last_width == width and self.last_height == height and self.last_scale == scale) {
                 for (self.widgets[0..self.widget_count]) |w| {
                     if (w.id == self.ripple.widget_id) {
                         clip = w.rect.intersect(full);
@@ -1166,10 +1616,9 @@ pub const PrefsUi = struct {
             }
             dirty.* = clip;
         }
-        if (std.meta.eql(clip, full)) self.layout(cfg, platform, width, height, scale);
+        if (std.meta.eql(clip, full) or tb_anim_before) self.layout(cfg, platform, width, height, scale);
 
         const pal = PrefPalette.from_theme(cfg.is_dark());
-        const rail_w = @min(dip(scale, 146), @max(dip(scale, 84), @divTrunc(width, 4)));
         const surf = draw.Surface{ .pixels = out_bgra, .stride = width, .clip = clip };
 
         // 1. Fill left rail (#F4F5F4 / #1B1C1C) and right paper (#FFFFFF / #222323).
@@ -1204,6 +1653,9 @@ pub const PrefsUi = struct {
 
         // 2. Render all laid-out widgets (rail + right paper pane).
         if (!self.apps_rect.is_empty()) draw.fill_rounded_rect(&pane_surf, self.apps_rect, 5.0 * scale, pal.field, 255);
+        for (self.tr_rects) |tr| {
+            if (!tr.is_empty()) draw.fill_rounded_rect(&pane_surf, tr, 5.0 * scale, pal.field, 255);
+        }
         for (self.widgets[0..self.widget_count], 0..) |*w, idx| {
             if (w.rect.intersect(clip).is_empty()) continue;
             const target = if (w.in_rail) &surf else &pane_surf;
@@ -1348,6 +1800,12 @@ pub const PrefsUi = struct {
             }
         }
 
+        // 2b. Render Apple-style interactive "功能选择" preview bar & spring-animated draggable cards.
+        var tb_still_animating = false;
+        if (self.active_page == 10 and self.tb_drag.initialized) {
+            tb_still_animating = self.step_and_render_toolbar_page(cfg, platform, &pane_surf, pal, scale, now_ms);
+        }
+
         // Draw subtle scrollbar indicator if content overflows vertically.
         if (self.max_scroll > 0) {
             draw.fill_rounded_rect(&surf, self.scroll_thumb(), 3.0 * scale, glyphs.tone_rgb(pal.paper, pal.ink, if (self.dragging_scroll) 130 else 75), 255);
@@ -1405,7 +1863,333 @@ pub const PrefsUi = struct {
             }
         }
 
-        return ripple_still_running;
+        return ripple_still_running or tb_still_animating;
+    }
+
+    fn step_and_render_toolbar_page(
+        self: *PrefsUi,
+        cfg: *const config.Config,
+        platform: *const types.Platform,
+        pane_surf: *const draw.Surface,
+        pal: PrefPalette,
+        scale: f32,
+        now_ms: f64,
+    ) bool {
+        var dt: f32 = 0.016;
+        if (self.tb_drag.last_frame_ms > 0.0 and now_ms > self.tb_drag.last_frame_ms) {
+            dt = @floatCast(std.math.clamp((now_ms - self.tb_drag.last_frame_ms) / 1000.0, 0.002, 0.05));
+        }
+        self.tb_drag.last_frame_ms = now_ms;
+
+        // Edge auto-scroll while dragging near viewport top/bottom.
+        if (self.tb_drag.dragging_slot >= 0 and self.max_scroll > 0) {
+            const edge = 40.0 * scale;
+            const speed = 320.0 * scale * dt;
+            if (self.tb_drag.ptr_y < edge and self.scroll_y > 0) {
+                const factor = std.math.clamp((edge - self.tb_drag.ptr_y) / edge, 0.0, 1.0);
+                self.scroll_y = @max(0, self.scroll_y - @as(i32, @intFromFloat(@ceil(speed * factor))));
+            } else if (self.tb_drag.ptr_y > @as(f32, @floatFromInt(self.last_height)) - edge and self.scroll_y < self.max_scroll) {
+                const factor = std.math.clamp((self.tb_drag.ptr_y - (@as(f32, @floatFromInt(self.last_height)) - edge)) / edge, 0.0, 1.0);
+                self.scroll_y = @min(self.max_scroll, self.scroll_y + @as(i32, @intFromFloat(@ceil(speed * factor))));
+            }
+        }
+
+        // Advance independent X, Y and lift springs for all 19 module cards.
+        var animating = (self.tb_drag.dragging_slot >= 0);
+        for (cfg.toolbar_order, 0..) |slot, pos| {
+            if (slot >= config.TOOLBAR_SLOT_COUNT) continue;
+            const is_dragged = (self.tb_drag.dragging_slot == @as(i8, @intCast(slot)));
+            if (is_dragged) {
+                _ = step_spring(&self.tb_drag.lift[slot], &self.tb_drag.lift_v[slot], 1.0, 0.18, 1.0, dt);
+            } else {
+                const tx = self.tb_grid.cell_x(pos);
+                const ty = self.tb_grid.cell_y(pos);
+                const damp: f32 = if (self.tb_drag.lift[slot] > 0.05) 0.90 else 1.0;
+                const mx = step_spring(&self.tb_drag.anim_x[slot], &self.tb_drag.vel_x[slot], tx, 0.28, damp, dt);
+                const my = step_spring(&self.tb_drag.anim_y[slot], &self.tb_drag.vel_y[slot], ty, 0.28, damp, dt);
+                const ml = step_spring(&self.tb_drag.lift[slot], &self.tb_drag.lift_v[slot], 0.0, 0.22, 1.0, dt);
+                if (mx or my or ml) animating = true;
+            }
+        }
+
+        // 1. Live screenshot toolbar preview capsule + active count badge.
+        self.render_toolbar_preview(cfg, platform, pane_surf, pal, scale);
+
+        // 2. Recessed ghost landing slot beneath the actively dragged card.
+        if (self.tb_drag.dragging_slot >= 0) {
+            const dslot: u8 = @intCast(self.tb_drag.dragging_slot);
+            if (tb_slot_pos(cfg, dslot)) |tpos| {
+                const ghost = self.tb_grid.cell_rect_screen(tpos, self.scroll_y);
+                const rad = 10.0 * scale;
+                const accent: u32 = if (pal.is_dark) 0x3B82F6 else 0x007AFF;
+                const well_bg = glyphs.tone_rgb(pal.paper, accent, if (pal.is_dark) 30 else 18);
+                const well_edge = glyphs.tone_rgb(pal.paper, accent, if (pal.is_dark) 120 else 95);
+                draw.fill_rounded_rect(pane_surf, ghost, rad, well_bg, 255);
+                glyphs.draw_rounded_outline(pane_surf, ghost, rad, @max(1.2 * scale, 1.0), well_edge, 195);
+            }
+        }
+
+        const locale = i18n.Locale{ .language = cfg.active_language() };
+        const font_card = types.Font{ .pixel_size = 13.5 * scale, .bold = false, .monospace = false };
+
+        // 3. Draw resting cards first, then lifted/settling cards on top so shadows float cleanly.
+        for (cfg.toolbar_order) |slot| {
+            if (slot >= config.TOOLBAR_SLOT_COUNT) continue;
+            if (self.tb_drag.dragging_slot == @as(i8, @intCast(slot)) or self.tb_drag.lift[slot] >= 0.02) continue;
+            self.render_toolbar_card(cfg, platform, pane_surf, pal, scale, locale, &font_card, slot, false);
+        }
+        for (cfg.toolbar_order) |slot| {
+            if (slot >= config.TOOLBAR_SLOT_COUNT) continue;
+            if (self.tb_drag.dragging_slot == @as(i8, @intCast(slot))) continue;
+            if (self.tb_drag.lift[slot] < 0.02) continue;
+            self.render_toolbar_card(cfg, platform, pane_surf, pal, scale, locale, &font_card, slot, true);
+        }
+        if (self.tb_drag.dragging_slot >= 0) {
+            self.render_toolbar_card(cfg, platform, pane_surf, pal, scale, locale, &font_card, @intCast(self.tb_drag.dragging_slot), true);
+        }
+
+        return animating;
+    }
+
+    fn render_toolbar_preview(
+        self: *const PrefsUi,
+        cfg: *const config.Config,
+        platform: *const types.Platform,
+        pane_surf: *const draw.Surface,
+        pal: PrefPalette,
+        scale: f32,
+    ) void {
+        const tray = self.tb_preview_rect;
+        if (tray.is_empty()) return;
+
+        // Right-aligned live enabled counter badge ("19 / 19") aligned with preview heading row.
+        var count_buf: [24]u8 = undefined;
+        const count_text = std.fmt.bufPrint(&count_buf, "{d} / {d}", .{ cfg.toolbar_enabled_count(), config.TOOLBAR_SLOT_COUNT }) catch "";
+        if (count_text.len > 0) {
+            const font_badge = types.Font{ .pixel_size = 12.5 * scale, .bold = false, .monospace = false };
+            const bw = measure_label_w(platform, &font_badge, count_text, scale) + dip(scale, 14);
+            const bh = dip(scale, 22);
+            const br = Rect{
+                .left = tray.right - bw,
+                .top = tray.top - dip(scale, 29),
+                .right = tray.right,
+                .bottom = tray.top - dip(scale, 29) + bh,
+            };
+            draw.fill_rounded_rect(pane_surf, br, @as(f32, @floatFromInt(bh)) * 0.5, pal.field, 255);
+            draw_text_aligned(pane_surf, platform, &font_badge, count_text, br, pal.muted, true);
+        }
+
+        // Recessed preview stage backdrop.
+        const tray_rad = 10.0 * scale;
+        const stage_bg: u32 = if (pal.is_dark) 0x1A1B1B else 0xF3F4F3;
+        const stage_edge = glyphs.tone_rgb(stage_bg, pal.ink, if (pal.is_dark) 36 else 28);
+        draw.fill_rounded_rect(pane_surf, tray, tray_rad, stage_bg, 255);
+        glyphs.draw_rounded_outline(pane_surf, tray, tray_rad, @max(1.0 * scale, 1.0), stage_edge, 255);
+
+        // Build visible slots in live order.
+        var vis: [config.TOOLBAR_SLOT_COUNT]u8 = undefined;
+        var vis_n: usize = 0;
+        for (cfg.toolbar_order) |slot| {
+            if (slot >= config.TOOLBAR_SLOT_COUNT) continue;
+            if (!cfg.toolbar_enabled(slot)) continue;
+            vis[vis_n] = slot;
+            vis_n += 1;
+        }
+        if (vis_n == 0) return;
+
+        var transitions: usize = 0;
+        for (1..vis_n) |i| {
+            if (toolbar.slot_category(vis[i]) != toolbar.slot_category(vis[i - 1])) transitions += 1;
+        }
+        const use_seps = transitions > 0 and transitions <= 4;
+        const sep_n: i32 = if (use_seps) @intCast(transitions) else 0;
+
+        // Fit the mini screenshot toolbar cleanly inside the preview stage.
+        const max_bar_w = tray.width() - dip(scale, 20);
+        const pad_x = dip(scale, 6);
+        const sep_w = dip(scale, 7);
+        const raw_bs = @divTrunc(@max(12, max_bar_w - 2 * pad_x - sep_n * sep_w), @as(i32, @intCast(vis_n)));
+        const bs = std.math.clamp(raw_bs, dip(scale, 16), dip(scale, 26));
+        const bar_w = 2 * pad_x + @as(i32, @intCast(vis_n)) * bs + sep_n * sep_w;
+        const bar_h = bs + dip(scale, 8);
+        const bx = @divTrunc(tray.left + tray.right - bar_w, 2);
+        const by = @divTrunc(tray.top + tray.bottom - bar_h, 2);
+        const bar_rect = Rect{ .left = bx, .top = by, .right = bx + bar_w, .bottom = by + bar_h };
+
+        const tb_pal = if (pal.is_dark) &toolbar.PAL_DARK else &toolbar.PAL_LIGHT;
+        glyphs.draw_soft_shadow(pane_surf, bar_rect, 6.0 * scale, 7.0 * scale, 2.0 * scale, if (pal.is_dark) 68 else 28);
+        draw.fill_rounded_rect(pane_surf, bar_rect, 6.0 * scale, tb_pal.bg, 255);
+        glyphs.draw_rounded_outline(pane_surf, bar_rect, 6.0 * scale, @max(1.0 * scale, 1.0), tb_pal.edge, 255);
+
+        const active_slot: i8 = if (self.tb_drag.dragging_slot >= 0) self.tb_drag.dragging_slot else self.tb_drag.hovered_slot;
+        const icon_sz: f32 = @as(f32, @floatFromInt(bs)) * 0.64;
+        var cx = bx + pad_x;
+        const cy = by + dip(scale, 4);
+        for (0..vis_n) |i| {
+            if (use_seps and i > 0 and toolbar.slot_category(vis[i]) != toolbar.slot_category(vis[i - 1])) {
+                const sx = cx + @divTrunc(sep_w, 2);
+                draw.fill_rect(pane_surf, .{ .left = sx, .top = cy + @divTrunc(bs, 5), .right = sx + 1, .bottom = cy + bs - @divTrunc(bs, 5) }, tb_pal.sep);
+                cx += sep_w;
+            }
+            const slot = vis[i];
+            const btn_r = Rect{ .left = cx, .top = cy, .right = cx + bs, .bottom = cy + bs };
+            const is_hot = (active_slot == @as(i8, @intCast(slot)));
+            if (is_hot) {
+                draw.fill_rounded_rect(pane_surf, btn_r.inflate(-1), 4.0 * scale, tb_pal.sel_bg, 255);
+            }
+            const icon_kind = toolbar.slot_icon(slot, cfg.shape_tool, cfg.brush_tool, cfg.stroke_choice, cfg.uniform_arrow);
+            const ink = if (slot == @backingInt(config.ToolbarSlot.ok)) tb_pal.ok_green else if (is_hot) tb_pal.accent_ink else tb_pal.ink;
+            icons.draw_icon(
+                pane_surf,
+                icon_kind,
+                (@as(f32, @floatFromInt(btn_r.left + btn_r.right)) - icon_sz) * 0.5,
+                (@as(f32, @floatFromInt(btn_r.top + btn_r.bottom)) - icon_sz) * 0.5,
+                icon_sz,
+                ink,
+                255,
+            );
+            cx += bs;
+        }
+    }
+
+    fn render_toolbar_card(
+        self: *const PrefsUi,
+        cfg: *const config.Config,
+        platform: *const types.Platform,
+        pane_surf: *const draw.Surface,
+        pal: PrefPalette,
+        scale: f32,
+        locale: i18n.Locale,
+        font_card: *const types.Font,
+        slot: u8,
+        elevated_pass: bool,
+    ) void {
+        const lift = std.math.clamp(self.tb_drag.lift[slot], 0.0, 1.0);
+        const is_dragged = (self.tb_drag.dragging_slot == @as(i8, @intCast(slot)));
+        const is_pressed = (!is_dragged and self.tb_drag.pressed_slot == @as(i8, @intCast(slot)));
+        const is_hover = (self.tb_drag.dragging_slot < 0 and self.tb_drag.hovered_slot == @as(i8, @intCast(slot)));
+        const enabled = cfg.toolbar_enabled(slot);
+
+        const base_r = self.tb_card_rect_screen(slot);
+        // Subtle Apple physical scale: +3.2% when lifted, -1.2% on instant press down.
+        const expand_f: f32 = if (lift > 0.005)
+            lift * 0.032
+        else if (is_pressed)
+            -0.012
+        else
+            0.0;
+        const dx: i32 = @intFromFloat(@round(@as(f32, @floatFromInt(base_r.width())) * expand_f * 0.5));
+        const dy: i32 = @intFromFloat(@round(@as(f32, @floatFromInt(base_r.height())) * expand_f * 0.5));
+        const card = Rect{
+            .left = base_r.left - dx,
+            .top = base_r.top - dy,
+            .right = base_r.right + dx,
+            .bottom = base_r.bottom + dy,
+        };
+        if (!elevated_pass and card.intersect(pane_surf.clip).is_empty()) return;
+
+        const rad = 10.0 * scale;
+        if (lift > 0.01) {
+            const sh_spread = (6.0 + 10.0 * lift) * scale;
+            const sh_oy = (2.0 + 5.0 * lift) * scale;
+            const sh_alpha: u8 = @intFromFloat(@round((if (pal.is_dark) @as(f32, 118.0) else 52.0) * lift));
+            glyphs.draw_soft_shadow(pane_surf, card, rad, sh_spread, sh_oy, sh_alpha);
+        }
+
+        // Apple-style layered card surfaces (elevated pure card vs calm resting tile).
+        const rest_bg: u32 = if (pal.is_dark)
+            (if (enabled) (if (is_hover) 0x313434 else 0x2A2C2C) else (if (is_hover) 0x2A2B2B else 0x242525))
+        else
+            (if (enabled) (if (is_hover) 0xEFF1F0 else 0xF7F8F7) else (if (is_hover) 0xF2F3F2 else 0xFAFAFA));
+        const lift_bg: u32 = if (pal.is_dark) 0x353839 else 0xFFFFFF;
+        const card_bg = if (lift > 0.01)
+            glyphs.tone_rgb(rest_bg, lift_bg, @intFromFloat(@round(lift * 255.0)))
+        else
+            rest_bg;
+
+        const rest_border: u32 = if (pal.is_dark)
+            (if (enabled) 0x3A3D3D else 0x2F3131)
+        else
+            (if (enabled) 0xE1E3E1 else 0xEBECEB);
+        const lift_border: u32 = if (pal.is_dark) 0x5B6062 else 0xCACCCA;
+        const card_border = if (lift > 0.01)
+            glyphs.tone_rgb(rest_border, lift_border, @intFromFloat(@round(lift * 255.0)))
+        else
+            rest_border;
+
+        draw.fill_rounded_rect(pane_surf, card, rad, card_bg, 255);
+        glyphs.draw_rounded_outline(pane_surf, card, rad, @max(1.0 * scale, 1.0), card_border, 255);
+
+        // 1. 4x4 supersampled Checkbox mark.
+        const chk_side = dip(scale, 16);
+        const chk_x = card.left + dip(scale, 11);
+        const chk_y = @divTrunc(card.top + card.bottom - chk_side, 2);
+        const chk_accent: u32 = if (pal.is_dark) 0x58A6FF else 0x007AFF;
+        const chk_fg = if (enabled) chk_accent else pal.muted;
+        glyphs.draw_selection_mark(
+            pane_surf,
+            .{ .left = chk_x, .top = chk_y, .right = chk_x + chk_side, .bottom = chk_y + chk_side },
+            false,
+            enabled,
+            chk_fg,
+            pal.muted,
+            if (enabled) 0xFFFFFF else card_bg,
+        );
+
+        // 2. Exact screenshot toolbar vector icon inside a soft Apple icon tile.
+        const well_side = dip(scale, 26);
+        const well_x = chk_x + chk_side + dip(scale, 10);
+        const well_y = @divTrunc(card.top + card.bottom - well_side, 2);
+        const well_r = Rect{ .left = well_x, .top = well_y, .right = well_x + well_side, .bottom = well_y + well_side };
+        const well_bg: u32 = if (pal.is_dark)
+            (if (enabled) 0x353839 else 0x292B2B)
+        else
+            (if (enabled) 0xFFFFFF else 0xF1F2F1);
+        draw.fill_rounded_rect(pane_surf, well_r, 6.0 * scale, well_bg, 255);
+        if (!pal.is_dark and enabled) {
+            glyphs.draw_rounded_outline(pane_surf, well_r, 6.0 * scale, @max(0.9 * scale, 0.9), 0xE2E4E2, 255);
+        }
+
+        const icon_kind = toolbar.slot_icon(slot, cfg.shape_tool, cfg.brush_tool, cfg.stroke_choice, cfg.uniform_arrow);
+        const icon_sz: f32 = 17.5 * scale;
+        const tb_pal = if (pal.is_dark) &toolbar.PAL_DARK else &toolbar.PAL_LIGHT;
+        const icon_ink = if (!enabled)
+            glyphs.tone_rgb(card_bg, pal.ink, 95)
+        else if (slot == @backingInt(config.ToolbarSlot.ok))
+            tb_pal.ok_green
+        else
+            pal.ink;
+        icons.draw_icon(
+            pane_surf,
+            icon_kind,
+            (@as(f32, @floatFromInt(well_r.left + well_r.right)) - icon_sz) * 0.5,
+            (@as(f32, @floatFromInt(well_r.top + well_r.bottom)) - icon_sz) * 0.5,
+            icon_sz,
+            icon_ink,
+            255,
+        );
+
+        // 3. Module label.
+        const text_ink = if (enabled) pal.ink else pal.muted;
+        const grip_reserve = dip(scale, 28);
+        draw_text_aligned(pane_surf, platform, font_card, toolbar_slot_label(locale, slot), .{
+            .left = well_r.right + dip(scale, 9),
+            .top = card.top,
+            .right = @max(well_r.right + dip(scale, 12), card.right - grip_reserve),
+            .bottom = card.bottom,
+        }, text_ink, false);
+
+        // 4. Apple-style 3-bar tactile reorder grip handle on the right edge.
+        const gx0: f32 = @floatFromInt(card.right - dip(scale, 20));
+        const gx1: f32 = @floatFromInt(card.right - dip(scale, 10));
+        const gcy: f32 = @as(f32, @floatFromInt(card.top + card.bottom)) * 0.5;
+        const gstep: f32 = 3.2 * scale;
+        const gsw: f32 = @max(1.3 * scale, 1.15);
+        const grip_hot = is_dragged or (is_hover and self.tb_drag.hovered_on_grip);
+        const grip_ink = if (grip_hot) pal.ink else glyphs.tone_rgb(card_bg, pal.ink, if (is_hover) 118 else 72);
+        draw.draw_line(pane_surf, gx0, gcy - gstep, gx1, gcy - gstep, gsw, grip_ink, 255);
+        draw.draw_line(pane_surf, gx0, gcy, gx1, gcy, gsw, grip_ink, 255);
+        draw.draw_line(pane_surf, gx0, gcy + gstep, gx1, gcy + gstep, gsw, grip_ink, 255);
     }
 
     // Paint the exact 320ms expanding clipped ink wave from preferences_style.inc ink_wave().

@@ -20,6 +20,27 @@ void str_free(Str *s) {
     *s = (Str){0};
 }
 
+void spans_free(Spans *s) {
+    mem_free(s->p);
+    *s = (Spans){0};
+}
+
+bool spans_addn(Spans *s, const OcrSpan *items, int n) {
+    if (n <= 0) return true;
+    if (n >= INT_MAX - s->n) return false;
+    int need = s->n + n;
+    if (need > s->cap) {
+        int cap = need > INT_MAX / 2 ? need : MAXI(64, need * 2);
+        OcrSpan *p = mem_grow(s->p, (size_t)cap * sizeof *p);
+        if (!p) return false;
+        s->p = p;
+        s->cap = cap;
+    }
+    memcpy(s->p + s->n, items, (size_t)n * sizeof *items);
+    s->n += n;
+    return true;
+}
+
 void str_addn(Str *s, const WCHAR *text, int n) {
     if (n <= 0 || n >= INT_MAX - s->n) return;
     int need = s->n + n + 1;
@@ -61,6 +82,8 @@ static void close_engine(void) {
 }
 
 typedef void (__cdecl *emit_line)(void *, int, int, int, int, const char *, int);
+typedef void (__cdecl *emit_layout_line)(void *, int, int, int, int, int, uint8_t,
+                                         const WCHAR *, const int32_t *, int);
 
 /* Preload the verified VC runtime in dependency order. Loading ORT with a
  * broad directory search would also resolve system imports from that folder. */
@@ -107,6 +130,30 @@ int __cdecl snip_ocr_v1(const wchar_t *dir, const uint32_t *pixels,
             } else success = false;
         }
         mem_free(buffer);
+    }
+    ocr_free(&out);
+    return success;
+}
+
+/* Emit reading-order lines with per-WCHAR pixel spans directly in UTF-16. */
+int __cdecl snip_ocr_layout_v1(const wchar_t *dir, const uint32_t *pixels,
+                               int width, int height, emit_layout_line emit, void *ctx) {
+    if (!pixels) return ready() || open_engine(dir);
+    if (!dir || (unsigned)((dir[0] | 32) - 'a') >= 26 || dir[1] != ':' || dir[2] != '\\' ||
+        !emit || width <= 0 || height <= 0 || (int64_t)width * height > (1 << 28)) return 0;
+
+    OcrOut out = {0};
+    bool success = (ready() || open_engine(dir)) && ocr_run(pixels, width, width, height, 1.0f, &out);
+    if (!success) close_engine();
+    if (success && out.n) {
+        for (int i = 0; i < out.n; ++i) {
+            const OcrLine *line = &out.line[i];
+            if (line->len <= 0 || line->text + line->len > out.chars.n || line->text + line->len > out.spans.n)
+                continue;
+            RECT r = line->rc;
+            emit(ctx, r.left, r.top, r.right, r.bottom, line->row, line->vertical,
+                 out.chars.p + line->text, (const int32_t *)(out.spans.p + line->text), line->len);
+        }
     }
     ocr_free(&out);
     return success;

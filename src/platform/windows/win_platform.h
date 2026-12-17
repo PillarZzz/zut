@@ -38,6 +38,8 @@ uint32_t win_system_language(void);
 #define WM_OCR_INSTALLED (WM_APP + 41)
 #define WM_OCR_READY (WM_APP + 12)
 #define WM_UPDATE_READY (WM_APP + 14)
+#define WM_TRANSLATE_EVENT (WM_APP + 42)
+#define WM_TRANSLATE_TEST (WM_APP + 43)
 
 /* Retained layer state stored per display on Windows. */
 typedef struct {
@@ -176,7 +178,15 @@ bool win_pin_create(void *ctx,
                     int32_t w,
                     int32_t h,
                     int32_t stride);
+bool win_pin_translate_create(void *ctx,
+                              int32_t display_index,
+                              snip_rect_t frame,
+                              const uint32_t *px,
+                              int32_t w,
+                              int32_t h,
+                              int32_t stride);
 void win_pin_toggle_all(void *ctx);
+void win_pin_set_borders_hidden(win_context_t *win, bool hidden);
 bool win_pin_clipboard(win_context_t *win);
 void win_settings_show(void *ctx, const snip_pref_schema_t *schema);
 bool win_ocr_key(MSG *msg);
@@ -189,6 +199,49 @@ bool win_ocr_recognize_async(void *ctx,
                              int32_t stride,
                              snip_ocr_callback_t callback,
                              void *user_data);
+typedef struct {
+    int32_t left, top, right, bottom;
+    int32_t row;
+    uint32_t char_offset;
+    uint32_t char_count;
+    uint8_t vertical;
+    uint8_t pad[3];
+} win_ocr_line_rec_t;
+
+typedef struct {
+    int32_t a, b;
+} win_ocr_char_span_t;
+
+typedef struct {
+    uint32_t line_count;
+    uint32_t char_count;
+} win_ocr_layout_t;
+
+static inline const win_ocr_line_rec_t *win_ocr_layout_lines(const win_ocr_layout_t *l) {
+    return (const win_ocr_line_rec_t *)(l + 1);
+}
+static inline const win_ocr_char_span_t *win_ocr_layout_spans(const win_ocr_layout_t *l) {
+    return (const win_ocr_char_span_t *)(win_ocr_layout_lines(l) + l->line_count);
+}
+static inline const WCHAR *win_ocr_layout_chars(const win_ocr_layout_t *l) {
+    return (const WCHAR *)(win_ocr_layout_spans(l) + l->char_count);
+}
+static inline size_t win_ocr_layout_bytes(uint32_t lines, uint32_t chars) {
+    return sizeof(win_ocr_layout_t) +
+           (size_t)lines * sizeof(win_ocr_line_rec_t) +
+           (size_t)chars * sizeof(win_ocr_char_span_t) +
+           ((size_t)chars + 1) * sizeof(WCHAR);
+}
+
+typedef void (*win_ocr_layout_callback_t)(win_ocr_layout_t *layout, bool ok, void *user_data);
+bool win_ocr_layout_async(win_context_t *win,
+                          const uint32_t *px,
+                          int32_t w,
+                          int32_t h,
+                          int32_t stride,
+                          win_ocr_layout_callback_t callback,
+                          void *user_data);
+void win_pin_ocr_pump(win_context_t *win);
 void win_ocr_complete(win_context_t *win);
 bool win_ocr_packed(void);
 bool win_ocr_installed(void);
@@ -199,7 +252,10 @@ void win_ocr_prepare(win_context_t *win);
 void win_ocr_stop(void);
 int win_ocr_child(const char *handle);
 typedef void (__cdecl *win_ocr_line_t)(void *, int, int, int, int, const char *, int);
+typedef void (__cdecl *win_ocr_layout_line_t)(void *, int, int, int, int, int, uint8_t,
+                                              const WCHAR *, const int32_t *, int);
 bool win_ocr_offline(const uint32_t *pixels, int width, int height, win_ocr_line_t emit, void *ctx);
+bool win_ocr_offline_layout(const uint32_t *pixels, int width, int height, win_ocr_layout_line_t emit, void *ctx);
 void win_long_capture_start(void *ctx, int32_t display_index, snip_rect_t region);
 bool win_long_active(void);
 void win_long_cancel(void);
@@ -215,5 +271,65 @@ void win_apply_preferences(void);
 WCHAR *win_process_name(DWORD pid, WCHAR path[MAX_PATH]);
 bool win_use_config_directory(const WCHAR *dir);
 size_t win_config_path(void *ctx, char *out_path, size_t out_cap);
+
+/* In-place screenshot translation (win_translate.c). */
+typedef struct {
+    RECT rc;
+    RECT erase_rc;
+    RECT drawn_rc;
+    int line_start;
+    int line_count;
+    int avg_line_h;
+    int visual_cap_h;
+    int visual_cy;
+    int line_pitch;
+    int drawn_font_h;
+    uint32_t bg_top;
+    uint32_t bg_bot;
+    uint32_t fg_rgb;
+    int align;
+    int weight;        /* 300=Light, 400=Regular, 600=Semibold, 700=Bold */
+    int expand_r;
+    int expand_b;
+    bool is_complex;
+    bool bold;
+    bool src_cjk;
+    bool vertical;
+    bool translated;
+    char *src_utf8;
+    WCHAR *dst_wide;
+} win_tr_block_t;
+
+typedef struct {
+    win_tr_block_t *blocks;
+    RECT *line_rects;
+    int block_count;
+    int line_rect_count;
+    int done_count;
+} win_tr_plan_t;
+
+typedef struct win_tr_job win_tr_job_t;
+
+typedef struct {
+    HWND target_pin;
+    uint32_t gen;
+    int block_index;   /* >=0: block update; -1: job finished */
+    bool ok;
+    int elapsed_ms;
+    WCHAR *text;       /* owned by event when block_index >= 0 */
+    char error[128];
+} win_tr_event_t;
+
+win_tr_plan_t *win_tr_build_plan(const uint32_t *bgra, int w, int h, const win_ocr_layout_t *layout);
+void win_tr_free_plan(win_tr_plan_t *plan);
+void win_tr_paint_block(const uint32_t *orig_px, HBITMAP dst_dib, uint32_t *dst_px,
+                        int w, int h, win_tr_plan_t *plan, int block_idx);
+win_ocr_layout_t *win_tr_build_layout(const win_tr_plan_t *plan, int w, int h);
+win_tr_job_t *win_tr_start_job(HWND daemon_hwnd, HWND target_pin, uint32_t gen,
+                               const win_tr_plan_t *plan, const snip_translate_config_t *cfg);
+void win_tr_cancel_job(win_tr_job_t *job);
+void win_tr_test_connection(HWND daemon_hwnd, const snip_translate_config_t *cfg);
+void win_pin_handle_translate_event(win_context_t *win, win_tr_event_t *ev);
+void win_translate_handle_test_event(win_context_t *win, win_tr_event_t *ev);
 
 #endif /* SNIP_WIN_PLATFORM_H */

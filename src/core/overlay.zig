@@ -76,7 +76,7 @@ pub const OverlaySession = struct {
     ocr_session: u64 = 0,
     ocr_revision: u64 = 0,
     sampling_color: bool = false,
-    pending_action: enum { none, save, copy, record, gif, long } = .none,
+    pending_action: enum { none, save, copy, record, gif, long, translate } = .none,
 
     displays: types.DisplayList = .{},
     active_display: i32 = 0,
@@ -248,6 +248,8 @@ pub const OverlaySession = struct {
                     .text_style = a.text_style,
                     .has_picked = true,
                     .sampling_color = self.sampling_color,
+                    .toolbar_order = self.cfg.toolbar_order,
+                    .toolbar_mask = self.cfg.toolbar_mask,
                 };
             }
         }
@@ -268,6 +270,8 @@ pub const OverlaySession = struct {
             .text_style = self.text_style,
             .has_picked = false,
             .sampling_color = self.sampling_color,
+            .toolbar_order = self.cfg.toolbar_order,
+            .toolbar_mask = self.cfg.toolbar_mask,
         };
     }
 
@@ -885,7 +889,14 @@ pub const OverlaySession = struct {
         // Text input owns its shortcuts. In particular, Select All and Copy
         // must never expand or export the capture while typing.
         const typing = self.is_editing_text();
-        const binding = self.cfg.editor_binding(event);
+        var binding = self.cfg.editor_binding(event);
+        if (binding == .none and !typing and event.virtual_key != 0) {
+            if (config.Hotkey.parse(self.cfg.hotkey_slice(@backingInt(config.HotkeySlot.pin)))) |pin_hk| {
+                if (pin_hk.key != 0 and pin_hk.key == event.virtual_key and pin_hk.modifiers == event.modifiers) {
+                    binding = .pin;
+                }
+            }
+        }
         const history = ctrl_or_cmd and (event.key == .z or event.key == .y) and (binding == .undo or binding == .redo);
         if (typing and !history and event.key != .escape and event.key != .enter) {
             const text = self.annotations.items.items[self.picked_anno.?].text_utf8.items;
@@ -930,6 +941,26 @@ pub const OverlaySession = struct {
                 self.dirty_layers = true;
                 self.dirty_toolbar = true;
                 self.dirty_badge = true;
+            } else if (self.phase == .choosing and selectable(self.selection)) {
+                switch (binding) {
+                    .pin => self.finish_pin(),
+                    .copy => self.finish_copy(),
+                    .save => self.finish_save(),
+                    .ocr => {
+                        self.phase = .editing;
+                        self.emit(.selection, 0);
+                        self.dirty_layers = true;
+                        self.dirty_toolbar = true;
+                        self.dirty_badge = true;
+                        self.finish_ocr(false);
+                    },
+                    .ocr_copy => self.finish_ocr(true),
+                    .translate => self.finish_translate(),
+                    .long => self.finish_long_capture(),
+                    .record => self.finish_record(self.cfg.rec_format == .gif),
+                    .gif => self.finish_record(true),
+                    else => {},
+                }
             } else if (self.phase == .editing) {
                 switch (binding) {
                     .copy => self.finish_copy(),
@@ -1552,6 +1583,7 @@ pub const OverlaySession = struct {
                         .gif => self.finish_record(true),
                         .record => self.finish_record(self.cfg.rec_format == .gif),
                         .long => self.finish_long_capture(),
+                        .translate => self.finish_translate(),
                         .none => unreachable,
                     }
                     return;
@@ -1982,6 +2014,7 @@ pub const OverlaySession = struct {
             .action_save => self.finish_save(),
             .action_ocr => self.finish_ocr(false),
             .action_ocr_copy => self.finish_ocr(true),
+            .action_translate => self.finish_translate(),
             .action_rec => self.finish_record(self.cfg.rec_format == .gif),
             .action_long => self.finish_long_capture(),
             .action_close => self.cancel(),
@@ -2307,6 +2340,20 @@ pub const OverlaySession = struct {
                 _ = write(ctx, "", self.cfg.default_format, img.pixels.ptr, img.width, img.height, img.width);
             }
         }
+    }
+
+    // Hide overlay and create an in-place translated pin at the exact selection frame.
+    fn finish_translate(self: *OverlaySession) void {
+        self.emit(.output, @backingInt(toolbar.ToolbarButtonId.action_translate));
+        if (!self.cfg.ocr_enabled) return;
+        const translate_fn = self.platform.translate_pin orelse return;
+        const sel = self.selection;
+        const disp_idx = self.active_display;
+        const img = self.build_output_image() orelse return;
+        defer self.allocator.free(img.pixels);
+        const ctx = self.platform.context;
+        self.cancel();
+        _ = translate_fn(ctx, disp_idx, sel, img.pixels.ptr, img.width, img.height, img.width);
     }
 
     // Hide overlay and begin interactive screen recording (MP4 or GIF) on the selection.

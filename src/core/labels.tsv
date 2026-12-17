@@ -25,7 +25,7 @@ pref_hotkey_ocr	Capture and recognize text (F4)	截图并识别文字 (F4)	截�
 pref_picker_hex	Copy HEX format by default (uncheck for RGB; press Tab to switch)	取色默认复制 HEX 格式（取消则为 RGB，截图时按 Tab 切换）	取色預設複製 HEX 格式（取消則為 RGB，截圖時按 Tab 切換）	既定で HEX をコピー (Tab で RGB)	기본 HEX 복사 (Tab으로 RGB)	Copier en HEX (Tab pour RGB)	HEX kopieren (Tab für RGB)	Copiar HEX (Tab para RGB)
 pref_record_hint	Screen recording	录屏	錄影	画面録画	화면 녹화	Enregistrement d'écran	Bildschirmaufnahme	Grabar pantalla
 pref_update_check	Check for updates on GitHub Releases	检查 GitHub 新版本更新	檢查 GitHub 新版本更新	GitHub で更新を確認	GitHub에서 업데이트 확인	Vérifier sur GitHub	Auf GitHub prüfen	Buscar en GitHub
-pref_about_summary	sniplite	sniplite	sniplite	sniplite	sniplite	sniplite	sniplite	sniplite
+pref_about_summary	zut	zut	zut	zut	zut	zut	zut	zut
 pref_image_format	Output format	输出格式	輸出格式	出力形式	출력 형식	Format de sortie	Ausgabeformat	Formato de salida
 pref_auto_update	Check for updates automatically	自动检查更新	自動檢查更新	自動で更新を確認	업데이트 자동 확인	Recherche automatique	Automatisch nach Updates suchen	Buscar automáticamente
 system	System	跟随系统	跟隨系統	システムに従う	시스템 설정	Système	System	Sistema
@@ -148,7 +148,7 @@ launch_at_system_login	Launch at system login	开机启动	登入時自動啟動
 start_capture_immediately_when_launched	Start capture immediately when launched manually	手动打开时直接开始截图	手動開啟時直接開始擷取	手動起動時にすぐキャプチャ	직접 실행하면 바로 캡처	Capturer dès le lancement manuel	Bei manuellem Start sofort aufnehmen	Capturar al abrir manualmente la aplicación
 launch_to_capture_login_starts	Launch to capture. Login starts the app in the background.	手动启动时直接截图，开机自启时仍在后台运行。	手動啟動時直接擷取，登入時自動啟動則在背景執行。	手動起動で撮影、ログイン時はバックグラウンドで起動します。	직접 실행하면 캡처하고 로그인 시에는 백그라운드에서 시작합니다.	Capture au lancement manuel, en arrière-plan à la connexion.	Manueller Start öffnet die Aufnahme, Anmeldung startet im Hintergrund.	Captura al abrir la app. Al iniciar sesión se ejecuta en segundo plano.
 configuration	Settings file	配置文件存储位置	設定檔位置	設定ファイルの場所	설정 파일 위치	Fichier de réglages	Einstellungsdatei	Archivo de ajustes
-load_existing_settings_or_copy	Use the folder's existing sniplite.ini, or copy your current settings there.	如果目录中已有 sniplite.ini，将使用该文件。否则会复制当前配置。	若資料夾中已有 sniplite.ini，將使用該檔案。否則會複製目前設定。	フォルダーに sniplite.ini があれば使用し、なければ現在の設定をコピーします。	폴더에 sniplite.ini가 있으면 사용하고, 없으면 현재 설정을 복사합니다.	Utilise le fichier sniplite.ini du dossier ou y copie les réglages actuels.	Vorhandene sniplite.ini verwenden, sonst aktuelle Einstellungen kopieren.	Usa el sniplite.ini de la carpeta o copia allí la configuración actual.
+load_existing_settings_or_copy	Use the folder's existing zut.ini, or copy your current settings there.	如果目录中已有 zut.ini，将使用该文件。否则会复制当前配置。	若資料夾中已有 zut.ini，將使用該檔案。否則會複製目前設定。	フォルダーに zut.ini があれば使用し、なければ現在の設定をコピーします。	폴더에 zut.ini가 있으면 사용하고, 없으면 현재 설정을 복사합니다.	Utilise le fichier zut.ini du dossier ou y copie les réglages actuels.	Vorhandene zut.ini verwenden, sonst aktuelle Einstellungen kopieren.	Usa el zut.ini de la carpeta o copia allí la configuración actual.
 open_config_folder	Open folder	打开所在文件夹	開啟資料夾	フォルダーを開く	폴더 열기	Ouvrir le dossier	Ordner öffnen	Abrir carpeta
 open_config_file	Open configuration file	打开配置文件	開啟設定檔	設定ファイルを開く	설정 파일 열기	Ouvrir le fichier de configuration	Konfigurationsdatei öffnen	Abrir archivo de configuración
 also_save_to_file_when	Save a file when copying or pinning	复制或贴图时同时保存	複製或貼圖時同時儲存	コピーやピン留め時にも保存する	복사하거나 고정할 때 파일로도 저장	Enregistrer aussi lors de la copie ou de l'épinglage	Beim Kopieren oder Anheften auch speichern	Guardar también al copiar o fijar
@@ -210,7 +210,7 @@ only_checks_the_latest_version	Only asks GitHub for the latest version. Nothing 
 check_now	Check now	检查更新	檢查更新	更新を確認	지금 확인	Rechercher	Jetzt suchen	Buscar
 update_now	Update now	立即更新	立即更新	今すぐ更新	지금 업데이트	Mettre à jour	Aktualisieren	Actualizar
 download_manually	Download manually	手动下载	手動下載	手動ダウンロード	직접 다운로드	Télécharger	Herunterladen	Descargar
-louietang_cohenjikan_and_contributors	sniplite is developed by LouieTang, cohenjikan and all contributors.	sniplite 由 LouieTang、cohenjikan 及所有贡献者共同开发。	sniplite 由 LouieTang、cohenjikan 及所有貢獻者共同開發。	sniplite は LouieTang、cohenjikan をはじめとするすべての貢献者が開発しています。	LouieTang, cohenjikan 및 모든 기여자가 sniplite를 개발합니다.	sniplite est développé par LouieTang, cohenjikan et tous les contributeurs.	LouieTang, cohenjikan und alle Mitwirkenden entwickeln sniplite.	LouieTang, cohenjikan y todos los colaboradores desarrollan sniplite.
+louietang_cohenjikan_and_contributors	zut is based on sniplite by LouieTang, cohenjikan and contributors.	zut 基于 LouieTang、cohenjikan 及贡献者开发的 sniplite 定制。	zut 基於 LouieTang、cohenjikan 及貢獻者開發的 sniplite 客製化。	zut は LouieTang、cohenjikan らの sniplite をベースにしています。	zut는 LouieTang, cohenjikan 등의 sniplite를 기반으로 합니다.	zut est basé sur sniplite par LouieTang, cohenjikan et les contributeurs.	zut basiert auf sniplite von LouieTang, cohenjikan und Mitwirkenden.	zut se basa en sniplite de LouieTang, cohenjikan y colaboradores.
 a_lightweight_fast_screenshot_and	A light, fast screenshot and pin tool	轻量、快速的截图与贴图工具	輕量、快速的截圖與貼圖工具	軽くて速いスクリーンショット＆ピン留めツール	가볍고 빠른 화면 캡처, 고정 도구	Captures et épingles, légères et rapides	Schlank und schnell: Screenshots und Pins	Capturar y fijar, rápido y ligero
 license_mit	License: MIT	开源许可：MIT License	開源授權：MIT License	ライセンス：MIT License	라이선스: MIT	Licence : MIT	Lizenz: MIT	Licencia: MIT
 open_github_repository	View on GitHub	在 GitHub 查看项目	在 GitHub 檢視專案	GitHub で見る	GitHub에서 보기	Voir sur GitHub	Auf GitHub ansehen	Ver en GitHub
@@ -260,3 +260,24 @@ sc_nudge	Move by one pixel	挪一个像素	移動一個像素	1 ピクセル移�
 k_arrows	Arrow keys, W A S D	方向键、W A S D	方向鍵、W A S D	矢印キー、W A S D	방향키, W A S D	Flèches, W A S D	Pfeiltasten, W A S D	Flechas, W A S D
 sc_nudge10	Move by ten pixels	挪十个像素	移動十個像素	10 ピクセル移動	10픽셀 이동	Déplacer de dix pixels	Um 10 Pixel verschieben	Mover diez píxeles
 k_shift_same	The same with Shift	同时按住 Shift	同時按住 Shift	Shift を押しながら	Shift를 누른 채	Les mêmes avec Shift	Dieselben mit Shift	Las mismas con Shift
+translate_screenshot	Translate screenshot	截图翻译	截圖翻譯	画面翻訳	화면 번역	Traduire la capture	Screenshot übersetzen	Traducir captura
+translate_section	Screenshot Translation	截图翻译	截圖翻譯	画面翻訳	화면 번역	Traduction d’écran	Bildschirmübersetzung	Traducción de captura
+translate_hint	Uses local PP-OCRv6 layout boxes and an OpenAI-compatible API to render translations in place.	使用本地 PP-OCRv6 定位排版，调用兼容 OpenAI 协议的翻译 API 原位显示译文。	使用本機 PP-OCRv6 定位排版，呼叫相容 OpenAI 協定的翻譯 API 原位顯示譯文。	ローカル PP-OCRv6 の位置情報と OpenAI 互換 API で元の位置に翻訳を表示します。	로컬 PP-OCRv6 위치 정보와 OpenAI 호환 API로 원래 위치에 번역을 표시합니다.	Utilise PP-OCRv6 local et une API compatible OpenAI pour traduire sur place.	Nutzt lokales PP-OCRv6 und eine OpenAI-kompatible API zur In-Place-Übersetzung.	Usa PP-OCRv6 local y una API compatible con OpenAI para traducir en su sitio.
+translate_preset_label	API preset	API 模板	API 範本	API プリセット	API 프리셋	Modèle d’API	API-Vorlage	Plantilla de API
+translate_lang_label	Target language	目标语言	目標語言	翻訳先言語	대상 언어	Langue cible	Zielsprache	Idioma de destino
+translate_lang_auto	Auto (ZH ↔ EN)	自动互译 (中↔英)	自動互譯 (中↔英)	自動 (中↔英)	자동 (중↔영)	Auto (ZH ↔ EN)	Auto (ZH ↔ EN)	Auto (ZH ↔ EN)
+translate_url_label	API URL	接口地址	介面網址	API URL	API URL	URL de l’API	API-URL	URL de API
+translate_model_label	Model	模型名称	模型名稱	モデル	모델	Modèle	Modell	Modelo
+translate_key_label	API Key	API Key	API Key	API キー	API 키	Clé API	API-Schlüssel	Clave API
+translate_save	Save API settings	保存配置	儲存設定	設定を保存	설정 저장	Enregistrer	Speichern	Guardar
+translate_test	Test connection	测试连接	測試連線	接続テスト	연결 테스트	Tester	Testen	Probar
+page_toolbar	Features	功能选择	功能選擇	機能選択	기능 선택	Fonctions	Funktionen	Funciones
+toolbar_hint	Choose tools shown on the screenshot toolbar. Drag cards to reorder.	勾选截图后工具栏显示的功能，按住拖动模块卡片可自定义排序。	勾選截圖後工具列顯示的功能，按住拖動模組卡片可自訂排序。	ツールバーに表示する機能を選び、カードをドラッグして並べ替えます。	도구 모음에 표시할 기능을 선택하고 카드를 드래그해 순서를 바꾸세요.	Choisissez les outils de la barre et glissez les cartes pour réorganiser.	Werkzeuge für die Leiste wählen und Karten zum Sortieren ziehen.	Elige herramientas de la barra y arrastra las tarjetas para ordenar.
+toolbar_preview	Live toolbar preview	工具栏实时预览	工具列即時預覽	ツールバープレビュー	도구 모음 미리보기	Aperçu en direct	Live-Vorschau	Vista previa
+toolbar_modules	Toolbar modules	功能模块（支持拖动排序）	功能模組（支援拖動排序）	機能モジュール（ドラッグで並替）	기능 모듈 (드래그 정렬)	Modules (glisser pour trier)	Module (ziehen zum Sortieren)	Módulos (arrastrar para ordenar)
+toolbar_select_all	Select all	全选	全選	すべて選択	모두 선택	Tout sélectionner	Alle wählen	Seleccionar todo
+toolbar_shape	Shape	矩形 / 形状	矩形 / 形狀	図形	도형	Forme	Form	Forma
+toolbar_stroke	Line / Arrow	箭头 / 线条	箭頭 / 線條	矢印 / 線	화살표 / 선	Flèche / Ligne	Pfeil / Linie	Flecha / Línea
+toolbar_brush	Pen / Marker	画笔 / 荧光笔	畫筆 / 螢光筆	ペン / マーカー	펜 / 형광펜	Stylo / Surligneur	Stift / Marker	Lápiz / Marcador
+toolbar_cancel	Cancel	取消	取消	キャンセル	취소	Annuler	Abbrechen	Cancelar
+toolbar_ok	Copy / Done	完成 / 复制	完成 / 複製	完了 / コピー	완료 / 복사	Copier / OK	Kopieren / OK	Copiar / OK

@@ -22,8 +22,8 @@ static void default_path(WCHAR *out, size_t cap)
 {
     DWORD n = GetModuleFileNameW(NULL, out, (DWORD)cap);
     WCHAR *slash = n && n < (DWORD)cap ? wcsrchr(out, L'\\') : NULL;
-    if (slash && (slash - out) + ARRAYSIZE(L"\\sniplite.ini") <= cap)
-        lstrcpyW(slash + 1, L"sniplite.ini");
+    if (slash && (slash - out) + ARRAYSIZE(L"\\zut.ini") <= cap)
+        lstrcpyW(slash + 1, L"zut.ini");
     else
         out[0] = 0;
 }
@@ -38,9 +38,9 @@ static bool absolute_dir(const WCHAR *p)
 static bool location_file(const WCHAR *base, WCHAR *out, bool create)
 {
     DWORD n = GetEnvironmentVariableW(L"LOCALAPPDATA", out, MAX_PATH);
-    if (!n || n + ARRAYSIZE(L"\\sniplite\\locations\\0000000000000000.path") > MAX_PATH)
+    if (!n || n + ARRAYSIZE(L"\\zut\\locations\\0000000000000000.path") > MAX_PATH)
         return false;
-    const WCHAR *parts[] = {L"\\sniplite", L"\\locations"};
+    const WCHAR *parts[] = {L"\\zut", L"\\locations"};
     for (size_t i = 0; i < ARRAYSIZE(parts); ++i) {
         lstrcatW(out, parts[i]);
         if (create && !CreateDirectoryW(out, NULL) && GetLastError() != ERROR_ALREADY_EXISTS)
@@ -71,9 +71,9 @@ static void ini_resolve(WCHAR *path, size_t cap)
     if (ok && absolute_dir(dir) && lstrlenW(dir) == (int)(bytes / 2)) {
         int n = lstrlenW(dir);
         bool slash = dir[n - 1] != L'\\';
-        if (n + (int)slash + ARRAYSIZE(L"sniplite.ini") <= cap) {
+        if (n + (int)slash + ARRAYSIZE(L"zut.ini") <= cap) {
             lstrcpyW(path, dir);
-            lstrcpyW(path + n, slash ? L"\\sniplite.ini" : L"sniplite.ini");
+            lstrcpyW(path + n, slash ? L"\\zut.ini" : L"zut.ini");
         }
     }
 }
@@ -109,7 +109,7 @@ static HANDLE lock_file(const WCHAR *path)
             ch -= L'a' - L'A';
         hash = (hash ^ ch) * 1099511628211ull;
     }
-    wsprintfW(name, L"Global\\SnipLite.Ini.%08X%08X", (DWORD)(hash >> 32), (DWORD)hash);
+    wsprintfW(name, L"Global\\Zut.Ini.%08X%08X", (DWORD)(hash >> 32), (DWORD)hash);
     HANDLE lock = CreateMutexExW(NULL, name, 0, SYNCHRONIZE | MUTEX_MODIFY_STATE);
     if (lock) {
         DWORD result = WaitForSingleObject(lock, LOCK_TIMEOUT_MS);
@@ -323,11 +323,11 @@ static bool prepare_location(const WCHAR *next) {
 bool win_use_config_directory(const WCHAR *dir) {
     WCHAR base[MAX_PATH], next[MAX_PATH], marker[MAX_PATH];
     int n = lstrlenW(dir);
-    if (!absolute_dir(dir) || n + ARRAYSIZE(L"\\sniplite.ini") - (dir[n - 1] == L'\\') > MAX_PATH) return false;
+    if (!absolute_dir(dir) || n + ARRAYSIZE(L"\\zut.ini") - (dir[n - 1] == L'\\') > MAX_PATH) return false;
     default_path(base, MAX_PATH);
     if (!base[0]) return false;
     lstrcpyW(next, dir);
-    lstrcatW(next, dir[n - 1] == L'\\' ? L"sniplite.ini" : L"\\sniplite.ini");
+    lstrcatW(next, dir[n - 1] == L'\\' ? L"zut.ini" : L"\\zut.ini");
     if (!lstrcmpiW(win_config_name(), next)) return true;
     HANDLE lock = lock_file(base);
     bool ok = lock && location_file(base, marker, true) && prepare_location(next);

@@ -22,15 +22,17 @@ const patterns = [_]Text{ "solid", "dashed", "dotted" };
 const shapes = [_]Text{ "rectangle", "ellipse", "star" };
 const shape_ids = [_]u8{ 1, 2, 12 };
 const filenames = [_]Text{
-    "sniplite_yyyy-MM-dd_HH-mm-ss",   "sniplite_yyyyMMdd_HHmmss",
+    "zut_yyyy-MM-dd_HH-mm-ss",        "zut_yyyyMMdd_HHmmss",
     "Screenshot_yyyy-MM-dd_HH-mm-ss", "Screenshot_yyyyMMdd_HHmmss",
     "yyyy-MM-dd_HH-mm-ss",            "yyyyMMdd_HHmmss",
     "yyyyMMddHHmmss",
 };
+const translate_presets = [_]Text{ "deepseek", "qwen", "openai", "gemini", "ollama", "custom" };
+const translate_langs = [_]Text{ "auto", "zh-CN", "en", "ja", "ko", "zh-TW" };
 const hotkeys = [config.HOTKEY_COUNT]Text{
     "hotkey",        "copy_hotkey",   "quick_hotkey", "pin_hotkey",      "toggle_hotkey",
     "pick_hotkey",   "record_hotkey", "ocr_hotkey",   "ocr_copy_hotkey", "long_hotkey",
-    "window_hotkey",
+    "window_hotkey", "translate_hotkey",
 };
 
 const Key = enum(u8) {
@@ -73,6 +75,11 @@ const Key = enum(u8) {
     picker_live,
     ocr_enabled,
     ocr_preserve_table,
+    translate_preset,
+    translate_lang,
+    translate_url,
+    translate_model,
+    translate_key,
     block_fullscreen,
     tool_shape,
     tool_brush,
@@ -85,6 +92,8 @@ const Key = enum(u8) {
     tool_text_shadow,
     tool_text_outline,
     tool_text_outline_color,
+    toolbar_order,
+    toolbar_hidden,
 };
 const flags = [_]struct { Key, Text }{
     .{ .tray, "show_tray_icon" },                   .{ .autostart, "autostart" },                      .{ .auto_update, "auto_update" },
@@ -218,6 +227,60 @@ fn apply(cfg: *Config, id: u8, value: Text, preview: bool) void {
         _ = Config.set_text(if (key == .last_dir) &cfg.last_dir else &cfg.block_apps, value);
         return;
     }
+    if (key == .translate_url or key == .translate_model or key == .translate_key) {
+        const dst: []u8 = switch (key) {
+            .translate_url => &cfg.translate_url,
+            .translate_model => &cfg.translate_model,
+            else => &cfg.translate_key,
+        };
+        _ = Config.set_text_slice(dst, value);
+        return;
+    }
+    if (key == .toolbar_order) {
+        var order: [config.TOOLBAR_SLOT_COUNT]u8 = undefined;
+        var seen: u32 = 0;
+        var n: usize = 0;
+        var it = std.mem.splitScalar(u8, value, ',');
+        while (it.next()) |raw| {
+            const tok = std.mem.trim(u8, raw, " \t");
+            if (tok.len == 0) continue;
+            if (index(&config.TOOLBAR_SLOT_NAMES, tok)) |slot| {
+                const bit = @as(u32, 1) << @intCast(slot);
+                if (seen & bit == 0 and n < config.TOOLBAR_SLOT_COUNT) {
+                    order[n] = slot;
+                    n += 1;
+                    seen |= bit;
+                }
+            }
+        }
+        if (n > 0) {
+            for (0..config.TOOLBAR_SLOT_COUNT) |s| {
+                const bit = @as(u32, 1) << @intCast(s);
+                if (seen & bit == 0 and n < config.TOOLBAR_SLOT_COUNT) {
+                    order[n] = @intCast(s);
+                    n += 1;
+                }
+            }
+            cfg.toolbar_order = order;
+        }
+        return;
+    }
+    if (key == .toolbar_hidden) {
+        var mask: u32 = config.DEFAULT_TOOLBAR_MASK;
+        var it = std.mem.splitScalar(u8, value, ',');
+        while (it.next()) |raw| {
+            const tok = std.mem.trim(u8, raw, " \t");
+            if (tok.len == 0) continue;
+            if (index(&config.TOOLBAR_SLOT_NAMES, tok)) |slot| {
+                mask &= ~(@as(u32, 1) << @intCast(slot));
+            }
+        }
+        if ((mask & config.DEFAULT_TOOLBAR_MASK) == 0) {
+            mask |= @as(u32, 1) << @backingInt(config.ToolbarSlot.ok);
+        }
+        cfg.toolbar_mask = mask;
+        return;
+    }
     if (key == .save_dir or key == .rec_dir) {
         if (cfg.set_dir(key == .rec_dir, value) and key == .rec_dir and !preview)
             cfg.rec_follow_save_dir = value.len == 0;
@@ -309,6 +372,8 @@ fn apply(cfg: *Config, id: u8, value: Text, preview: bool) void {
             const bit = style_bit(key);
             if (eq(value, "on")) cfg.text_style |= bit else if (eq(value, "off")) cfg.text_style &= ~bit;
         },
+        .translate_preset => cfg.translate_preset = choice(value, &translate_presets, preview) orelse return,
+        .translate_lang => cfg.translate_lang = choice(value, &translate_langs, preview) orelse return,
         else => unreachable,
     }
 }
@@ -317,12 +382,12 @@ fn digit(b: bool) Text {
     return if (b) "1" else "0";
 }
 
-fn render(cfg: *const Config, id: usize, buf: *[32]u8) ?Text {
+fn render(cfg: *const Config, id: usize, buf: *[256]u8) ?Text {
     if (id >= swatch or id == @backingInt(Key.tool_text_outline_color)) {
         const color = if (id >= swatch) cfg.palette[id - swatch] else cfg.text_outline_color;
         return std.fmt.bufPrint(buf, "{X:0>6}", .{color}) catch unreachable;
     }
-    if (id >= bind) return cfg.editor_keys[id - bind].label(buf);
+    if (id >= bind) return cfg.editor_keys[id - bind].label(buf[0..32]);
     if (id >= hk) {
         const value = cfg.hotkey_slice(id - hk);
         if (std.mem.indexOf(u8, value, "Cmd+")) |pos| {
@@ -340,6 +405,11 @@ fn render(cfg: *const Config, id: usize, buf: *[32]u8) ?Text {
         .save_dir => cfg.save_dir[0..cfg.save_dir_len],
         .last_dir => std.mem.sliceTo(&cfg.last_dir, 0),
         .block_apps => std.mem.sliceTo(&cfg.block_apps, 0),
+        .translate_preset => translate_presets[@intCast(std.math.clamp(cfg.translate_preset, 0, @as(i32, @intCast(translate_presets.len - 1))))],
+        .translate_lang => translate_langs[@intCast(std.math.clamp(cfg.translate_lang, 0, @as(i32, @intCast(translate_langs.len - 1))))],
+        .translate_url => std.mem.sliceTo(&cfg.translate_url, 0),
+        .translate_model => std.mem.sliceTo(&cfg.translate_model, 0),
+        .translate_key => std.mem.sliceTo(&cfg.translate_key, 0),
         .rec_dir => if (cfg.rec_follow_save_dir) "" else cfg.rec_dir[0..cfg.rec_dir_len],
         .rec_previous => if (cfg.rec_follow_save_dir) cfg.rec_dir[0..cfg.rec_dir_len] else null,
         .file_name => filenames[@intCast(cfg.file_name_rule)],
@@ -364,6 +434,33 @@ fn render(cfg: *const Config, id: usize, buf: *[32]u8) ?Text {
         .tool_arrow_pattern => if (cfg.stroke_choice >= 3) patterns[cfg.stroke_choice % 3] else null,
         .tool_arrow_head => if (cfg.arrow_uniform()) "uniform" else "tapered",
         .tool_text_bold, .tool_text_italic, .tool_text_shadow, .tool_text_outline => if (cfg.text_style & style_bit(key) != 0) "on" else "off",
+        .toolbar_order => blk: {
+            var pos: usize = 0;
+            for (cfg.toolbar_order, 0..) |slot, i| {
+                const name = config.TOOLBAR_SLOT_NAMES[@min(slot, config.TOOLBAR_SLOT_COUNT - 1)];
+                if (i > 0) {
+                    buf[pos] = ',';
+                    pos += 1;
+                }
+                @memcpy(buf[pos..][0..name.len], name);
+                pos += name.len;
+            }
+            break :blk buf[0..pos];
+        },
+        .toolbar_hidden => blk: {
+            var pos: usize = 0;
+            for (0..config.TOOLBAR_SLOT_COUNT) |s| {
+                if (cfg.toolbar_enabled(@intCast(s))) continue;
+                const name = config.TOOLBAR_SLOT_NAMES[s];
+                if (pos > 0) {
+                    buf[pos] = ',';
+                    pos += 1;
+                }
+                @memcpy(buf[pos..][0..name.len], name);
+                pos += name.len;
+            }
+            break :blk buf[0..pos];
+        },
         else => unreachable,
     };
 }
@@ -411,7 +508,7 @@ const Section = struct {
                 inside = false;
             }
             const name = std.mem.trim(u8, line[1..close], " \t");
-            const native = eq(name, "sniplite");
+            const native = eq(name, "zut") or eq(name, "sniplite");
             if (native or (s.kind != .preview and eq(name, "sniplite-next"))) {
                 s = .{ .header = start, .start = lines.pos, .end = text.len, .kind = if (native) .sniplite else .preview };
                 inside = true;
@@ -459,7 +556,6 @@ const Entries = struct {
             self.order[self.len] = id;
             self.len += 1;
         }
-        if (!preview) cfg.auto_update = true;
         if (self.values[@backingInt(Key.save_dir)] == null) {
             if (quick) |path| _ = cfg.set_dir(false, path);
         }
@@ -517,9 +613,9 @@ const Output = struct {
     }
 };
 
-fn changed(cfg: *const Config, old: *const Config, id: usize, buf: *[32]u8) ?Text {
+fn changed(cfg: *const Config, old: *const Config, id: usize, buf: *[256]u8) ?Text {
     const value = render(cfg, id, buf) orelse return null;
-    var scratch: [32]u8 = undefined;
+    var scratch: [256]u8 = undefined;
     const before = render(old, id, &scratch) orelse return value;
     return if (std.mem.eql(u8, value, before)) null else value;
 }
@@ -533,7 +629,7 @@ pub fn merge(cfg: *const Config, baseline: ?*const Config, original: Text, buf: 
     else if (@import("builtin").os.tag == .windows) "\r\n" else "\n";
     var out = Output{ .buf = buf };
     try out.add(original[0..prefix]);
-    var tmp: [32]u8 = undefined;
+    var tmp: [256]u8 = undefined;
     var entries = Entries{};
     var disk: Config = undefined;
     const old = baseline orelse &disk;
@@ -556,7 +652,7 @@ pub fn merge(cfg: *const Config, baseline: ?*const Config, original: Text, buf: 
         // Import the numeric preview once. Only its known keys are replaced.
         try out.add(text[s.preamble..if (s.kind == .preview) s.header else s.end]);
         if (out.len > prefix) try out.newline(eol);
-        try out.add("[sniplite]");
+        try out.add("[zut]");
         try out.add(eol);
         if (s.kind == .preview) {
             var lines = Lines{ .text = text[s.start..s.end] };

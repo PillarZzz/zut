@@ -10,7 +10,7 @@ const annotation = @import("annotation.zig");
 const ini_file = @import("ini.zig");
 
 pub const version = "2.0";
-pub const product = "sniplite " ++ version;
+pub const product = "zut " ++ version;
 
 pub const Language = enum(i32) {
     system = 0,
@@ -60,7 +60,7 @@ pub const RecQuality = enum(i32) {
 pub const RECORD_FPS = [_]i32{ 10, 15, 24, 25, 30, 50, 60 };
 pub const FPS_IDS = [_]u8{ 4, 0, 1, 5, 2, 6, 3 };
 
-pub const HOTKEY_COUNT = 11;
+pub const HOTKEY_COUNT = 12;
 
 pub const HotkeySlot = enum(usize) {
     capture = 0,
@@ -74,6 +74,7 @@ pub const HotkeySlot = enum(usize) {
     ocr_copy = 8,
     long_shot = 9,
     save_window = 10,
+    translate = 11,
 };
 
 pub const DEFAULT_HOTKEYS: [HOTKEY_COUNT][]const u8 = .{
@@ -86,9 +87,67 @@ pub const DEFAULT_HOTKEYS: [HOTKEY_COUNT][]const u8 = .{
     "None",
     "F4",
     "Shift+F4",
+    "Shift+F2",
     "None",
-    "None",
+    "Alt+T",
 };
+
+pub const TranslatePreset = struct {
+    id: []const u8,
+    label: []const u8,
+    url: []const u8,
+    model: []const u8,
+};
+
+pub const TRANSLATE_PRESETS = [_]TranslatePreset{
+    .{ .id = "deepseek", .label = "DeepSeek", .url = "https://api.deepseek.com/chat/completions", .model = "deepseek-flash" },
+    .{ .id = "qwen", .label = "Qwen-MT (DashScope)", .url = "https://dashscope.aliyuncs.com/compatible-mode/v1/chat/completions", .model = "qwen-mt-flash" },
+    .{ .id = "openai", .label = "OpenAI", .url = "https://api.openai.com/v1/chat/completions", .model = "gpt-4o-mini" },
+    .{ .id = "gemini", .label = "Gemini", .url = "https://generativelanguage.googleapis.com/v1beta/openai/chat/completions", .model = "gemini-2.5-flash" },
+    .{ .id = "ollama", .label = "Ollama (Local)", .url = "http://127.0.0.1:11434/v1/chat/completions", .model = "qwen2.5:7b" },
+    .{ .id = "custom", .label = "Custom", .url = "", .model = "" },
+};
+
+pub const TOOLBAR_SLOT_COUNT = 19;
+
+pub const ToolbarSlot = enum(u8) {
+    shape = 0,
+    stroke = 1,
+    brush = 2,
+    mosaic = 3,
+    text = 4,
+    number = 5,
+    spot = 6,
+    lens = 7,
+    undo = 8,
+    redo = 9,
+    long = 10,
+    rec = 11,
+    ocr = 12,
+    ocr_copy = 13,
+    translate = 14,
+    pin = 15,
+    save = 16,
+    close = 17,
+    ok = 18,
+};
+
+pub const TOOLBAR_SLOT_NAMES = [TOOLBAR_SLOT_COUNT][]const u8{
+    "shape",  "stroke", "brush", "mosaic", "text",     "number", "spot",  "lens",
+    "undo",   "redo",
+    "long",   "rec",    "ocr",   "ocr_copy", "translate", "pin",   "save",  "close", "ok",
+};
+
+pub const DEFAULT_TOOLBAR_ORDER: [TOOLBAR_SLOT_COUNT]u8 = .{
+    0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18,
+};
+pub const DEFAULT_TOOLBAR_MASK: u32 = (@as(u32, 1) << TOOLBAR_SLOT_COUNT) - 1;
+
+fn init_str(comptime N: usize, comptime value: []const u8) [N]u8 {
+    var buf: [N]u8 = @splat(0);
+    @memcpy(buf[0..value.len], value);
+    return buf;
+}
 
 // The first spelling of each virtual key is the one written by sniplite.
 pub const Hotkey = extern struct {
@@ -186,6 +245,7 @@ pub const EditorAction = enum(u8) {
     pin,
     ocr,
     ocr_copy,
+    translate,
     long,
     record,
     gif,
@@ -208,8 +268,8 @@ pub const EditorAction = enum(u8) {
 };
 
 pub const EDITOR_NAMES = [_][]const u8{
-    "copy", "save",    "pin",  "ocr",   "ocr_copy", "scroll", "record", "gif",  "size",   "undo",      "redo",    "monitor",
-    "rect", "ellipse", "line", "arrow", "pen",      "marker", "mosaic", "text", "number", "spotlight", "magnify", "color",
+    "copy", "save",    "pin",  "ocr",   "ocr_copy", "translate", "scroll", "record", "gif",  "size",   "undo",      "redo",    "monitor",
+    "rect", "ellipse", "line", "arrow", "pen",      "marker",    "mosaic", "text",   "number", "spotlight", "magnify", "color",
 };
 pub const EDITOR_COUNT = EDITOR_NAMES.len;
 
@@ -222,7 +282,7 @@ fn ctrl_shift(key: u32) Hotkey {
 }
 
 pub const DEFAULT_EDITOR_KEYS = [EDITOR_COUNT]Hotkey{
-    ctrl('C'),       ctrl('S'),       ctrl('T'), ctrl('O'), ctrl_shift('C'), ctrl('L'),
+    ctrl('C'),       ctrl('S'),       ctrl('T'), ctrl('O'), ctrl_shift('C'), ctrl_shift('T'), ctrl('L'),
     ctrl_shift('R'), ctrl_shift('G'), ctrl('R'), ctrl('Z'), ctrl('Y'),       ctrl('A'),
     ctrl('1'),       ctrl('2'),       ctrl('3'), ctrl('4'), ctrl('5'),       ctrl('6'),
     ctrl('7'),       ctrl('8'),       ctrl('9'), .{},       .{},             .{ .key = 'C' },
@@ -286,7 +346,7 @@ pub const Config = struct {
     app_name_prefix: bool = false,
     app_title_mode: i32 = 0,
     exit_ask: ExitAskMode = .esc_only,
-    detect_mode: DetectMode = .controls,
+    detect_mode: DetectMode = .elements,
     rotate_selection: bool = true,
     remember_tools: bool = true,
     shape_tool: u8 = 1,
@@ -319,9 +379,18 @@ pub const Config = struct {
     picker_hex_default: bool = true,
     picker_live: bool = false,
 
-    // OCR
+    // OCR & Translation
     ocr_enabled: bool = true,
     ocr_preserve_table: bool = true,
+    translate_preset: i32 = 0,
+    translate_lang: i32 = 0,
+    translate_url: [512]u8 = init_str(512, TRANSLATE_PRESETS[0].url),
+    translate_model: [128]u8 = init_str(128, TRANSLATE_PRESETS[0].model),
+    translate_key: [512]u8 = @splat(0),
+
+    // Toolbar customization
+    toolbar_order: [TOOLBAR_SLOT_COUNT]u8 = DEFAULT_TOOLBAR_ORDER,
+    toolbar_mask: u32 = DEFAULT_TOOLBAR_MASK,
 
     // Hotkeys & Exclusions
     yield_hotkey_fullscreen: bool = false,
@@ -463,6 +532,10 @@ pub const Config = struct {
             5 => {
                 self.ocr_enabled = def.ocr_enabled;
                 self.ocr_preserve_table = def.ocr_preserve_table;
+                self.translate_preset = def.translate_preset;
+                self.translate_lang = def.translate_lang;
+                self.translate_url = def.translate_url;
+                self.translate_model = def.translate_model;
             },
             6 => {
                 self.yield_hotkey_fullscreen = def.yield_hotkey_fullscreen;
@@ -472,16 +545,71 @@ pub const Config = struct {
                 self.editor_keys = def.editor_keys;
             },
             8 => self.auto_update = def.auto_update,
+            10 => {
+                self.toolbar_order = def.toolbar_order;
+                self.toolbar_mask = def.toolbar_mask;
+            },
             else => {},
         }
     }
 
+    pub fn toolbar_enabled(self: *const Config, slot: u8) bool {
+        if (slot >= TOOLBAR_SLOT_COUNT) return false;
+        return (self.toolbar_mask & (@as(u32, 1) << @intCast(slot))) != 0;
+    }
+
+    pub fn toolbar_enabled_count(self: *const Config) u32 {
+        return @popCount(self.toolbar_mask & DEFAULT_TOOLBAR_MASK);
+    }
+
+    pub fn toggle_toolbar_slot(self: *Config, slot: u8) bool {
+        if (slot >= TOOLBAR_SLOT_COUNT) return false;
+        const bit = @as(u32, 1) << @intCast(slot);
+        if (self.toolbar_mask & bit != 0) {
+            if (self.toolbar_enabled_count() <= 1) return false;
+            self.toolbar_mask &= ~bit;
+        } else {
+            self.toolbar_mask |= bit;
+        }
+        return true;
+    }
+
+    pub fn select_all_toolbar_slots(self: *Config) void {
+        self.toolbar_mask = DEFAULT_TOOLBAR_MASK;
+    }
+
+    pub fn move_toolbar_slot(self: *Config, from_pos: usize, to_pos: usize) bool {
+        if (from_pos >= TOOLBAR_SLOT_COUNT or to_pos >= TOOLBAR_SLOT_COUNT or from_pos == to_pos) return false;
+        const item = self.toolbar_order[from_pos];
+        if (from_pos < to_pos) {
+            var i = from_pos;
+            while (i < to_pos) : (i += 1) self.toolbar_order[i] = self.toolbar_order[i + 1];
+        } else {
+            var i = from_pos;
+            while (i > to_pos) : (i -= 1) self.toolbar_order[i] = self.toolbar_order[i - 1];
+        }
+        self.toolbar_order[to_pos] = item;
+        return true;
+    }
+
     // Reject overlong UTF-8 paths instead of storing a partial folder name.
-    pub fn set_text(buf: *[1024]u8, path: []const u8) bool {
+    pub fn set_text_slice(buf: []u8, path: []const u8) bool {
         if (path.len >= buf.len or !std.unicode.utf8ValidateSlice(path) or std.mem.indexOfAny(u8, path, "\x00\r\n") != null) return false;
         @memcpy(buf[0..path.len], path);
         buf[path.len] = 0;
         return true;
+    }
+
+    pub fn set_text(buf: *[1024]u8, path: []const u8) bool {
+        return set_text_slice(buf, path);
+    }
+
+    pub fn apply_translate_preset(self: *Config, idx: usize) void {
+        const clamped = @min(idx, TRANSLATE_PRESETS.len - 1);
+        self.translate_preset = @intCast(clamped);
+        const preset = TRANSLATE_PRESETS[clamped];
+        if (preset.url.len != 0) _ = set_text_slice(&self.translate_url, preset.url);
+        if (preset.model.len != 0) _ = set_text_slice(&self.translate_model, preset.model);
     }
 
     pub fn set_dir(self: *Config, recording: bool, path: []const u8) bool {
@@ -499,7 +627,7 @@ pub const Config = struct {
     // Match the seven timestamp formats shown in the capture settings.
     pub fn file_stem(self: *const Config, date: *const [6]u16, buf: []u8) ![]const u8 {
         const rule = self.file_name_rule;
-        const prefix = if (rule < 2) "sniplite_" else if (rule < 4) "Screenshot_" else "";
+        const prefix = if (rule < 2) "zut_" else if (rule < 4) "Screenshot_" else "";
         const dash = if (rule & 1 == 0 and rule < 6) "-" else "";
         return std.fmt.bufPrint(buf, "{s}{d:0>4}{s}{d:0>2}{s}{d:0>2}{s}{d:0>2}{s}{d:0>2}{s}{d:0>2}", .{
             prefix, date[0], dash, date[1], dash, date[2], if (rule == 6) "" else "_", date[3], dash, date[4], dash, date[5],

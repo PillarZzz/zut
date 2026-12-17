@@ -191,6 +191,14 @@ typedef struct {
     bool (*picker_sample)(void *context, int32_t display, snip_rect_t rect, uint32_t *pixels);
     /* Restart one hover timer on the UI thread. A zero delay cancels it. */
     void (*tooltip_timer)(void *context, uint32_t delay_ms);
+    /* Create an in-place pin at the captured region and run OCR + streaming translation. */
+    bool (*translate_pin)(void *context,
+                          int32_t display_index,
+                          snip_rect_t frame,
+                          const uint32_t *pixels_bgra,
+                          int32_t width,
+                          int32_t height,
+                          int32_t stride_pixels);
     /* Hosts that can present over the editor close it only after a successful save. */
     bool save_before_close;
 } snip_platform_t;

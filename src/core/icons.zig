@@ -27,6 +27,7 @@ pub const IconKind = enum(u8) {
     long_shot,
     ocr,
     ocr_copy,
+    translate,
     rec,
     gif,
     pin,
@@ -170,6 +171,15 @@ const PROG_OCR_COPY = [_]IconOp{
     .{ .kind = .polyline, .pts = &.{ 5.5, 3.0, 5.5, 11.5 } },
     .{ .kind = .polyline, .pts = &.{ 9.0, 8.5, 17.5, 8.5, 17.5, 17.5, 9.0, 17.5, 9.0, 8.5 } },
     .{ .kind = .polygon, .pts = &.{ 11.25, 6.5, 15.25, 6.5, 15.25, 10.0, 11.25, 10.0 } },
+};
+
+const PROG_TRANSLATE = [_]IconOp{
+    .{ .kind = .polyline, .pts = &.{ 6.8, 2.4, 7.2, 4.3 } },
+    .{ .kind = .polyline, .pts = &.{ 2.4, 5.2, 11.4, 5.2 } },
+    .{ .kind = .polyline, .pts = &.{ 9.4, 5.2, 7.2, 9.2, 3.0, 12.2 } },
+    .{ .kind = .polyline, .pts = &.{ 4.6, 6.4, 7.2, 9.6, 10.2, 11.5 } },
+    .{ .kind = .polyline, .pts = &.{ 11.0, 17.5, 14.5, 8.6, 18.0, 17.5 } },
+    .{ .kind = .polyline, .pts = &.{ 12.2, 14.7, 16.8, 14.7 } },
 };
 
 const PROG_REC = [_]IconOp{
@@ -325,6 +335,7 @@ fn program_for(kind: IconKind) []const IconOp {
         .long_shot => &PROG_LONG,
         .ocr => &PROG_OCR,
         .ocr_copy => &PROG_OCR_COPY,
+        .translate => &PROG_TRANSLATE,
         .rec => &PROG_REC,
         .gif => &PROG_GIF,
         .pin => &PROG_PIN,

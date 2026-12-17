@@ -7,16 +7,29 @@
 typedef struct win_ocr_job {
     HWND daemon;
     snip_ocr_callback_t callback;
+    win_ocr_layout_callback_t layout_cb;
     void *user_data;
     uint32_t *pixels;
     int32_t width, height;
-    bool table;
+    bool table, is_layout;
     char *text;
+    win_ocr_layout_t *layout;
     size_t length;
     LONG done;
     HRESULT status;
     void *view;
 } win_ocr_job_t;
+
+/* Queued interactive OCR request if triggered while a silent pin layout job is running. */
+typedef struct {
+    bool pending;
+    uint32_t *pixels;
+    int32_t width, height;
+    snip_ocr_callback_t callback;
+    void *user_data;
+} queued_user_ocr_t;
+
+static queued_user_ocr_t queued_user;
 
 static HRESULT format_lines(win_ocr_job_t *job, char **texts, size_t *lens, snip_rect_t *rects,
                             UINT32 count, size_t total, bool table) {
@@ -95,16 +108,93 @@ static HRESULT offline_recognize(win_ocr_job_t *job) {
     return hr;
 }
 
+typedef struct {
+    win_ocr_line_rec_t *lines;
+    win_ocr_char_span_t *spans;
+    WCHAR *chars;
+    uint32_t line_count, line_cap;
+    uint32_t char_count, char_cap;
+    bool failed;
+} layout_collect_t;
+
+static void __cdecl collect_layout_line(void *ctx, int left, int top, int right, int bottom,
+                                        int row, uint8_t vertical,
+                                        const WCHAR *chars, const int32_t *spans_ab, int len) {
+    layout_collect_t *c = ctx;
+    if (c->failed || len <= 0 || c->line_count >= 4000) return;
+    if (c->line_count == c->line_cap) {
+        uint32_t cap = c->line_cap ? c->line_cap * 2 : 64;
+        win_ocr_line_rec_t *more = realloc(c->lines, (size_t)cap * sizeof(*more));
+        if (!more) { c->failed = true; return; }
+        c->lines = more;
+        c->line_cap = cap;
+    }
+    if ((uint32_t)len > 1000000u - c->char_count) { c->failed = true; return; }
+    uint32_t need = c->char_count + (uint32_t)len;
+    if (need > c->char_cap) {
+        uint32_t cap = max(need, c->char_cap ? c->char_cap * 2 : 256);
+        win_ocr_char_span_t *ms = realloc(c->spans, (size_t)cap * sizeof(*ms));
+        WCHAR *mc = realloc(c->chars, ((size_t)cap + 1) * sizeof(WCHAR));
+        if (!ms || !mc) {
+            if (ms) c->spans = ms;
+            if (mc) c->chars = mc;
+            c->failed = true;
+            return;
+        }
+        c->spans = ms;
+        c->chars = mc;
+        c->char_cap = cap;
+    }
+    c->lines[c->line_count++] = (win_ocr_line_rec_t){
+        .left = left, .top = top, .right = right, .bottom = bottom,
+        .row = row, .char_offset = c->char_count, .char_count = (uint32_t)len,
+        .vertical = vertical, .pad = {0, 0, 0}
+    };
+    memcpy(c->spans + c->char_count, spans_ab, (size_t)len * sizeof(win_ocr_char_span_t));
+    memcpy(c->chars + c->char_count, chars, (size_t)len * sizeof(WCHAR));
+    c->char_count += (uint32_t)len;
+    c->chars[c->char_count] = 0;
+}
+
+static HRESULT offline_recognize_layout(win_ocr_job_t *job) {
+    layout_collect_t c = {0};
+    HRESULT hr = E_FAIL;
+    if (win_ocr_offline_layout(job->pixels, job->width, job->height, collect_layout_line, &c) && !c.failed) {
+        size_t total = win_ocr_layout_bytes(c.line_count, c.char_count);
+        win_ocr_layout_t *out = malloc(total);
+        if (!out) {
+            hr = E_OUTOFMEMORY;
+        } else {
+            out->line_count = c.line_count;
+            out->char_count = c.char_count;
+            if (c.line_count) memcpy((void *)win_ocr_layout_lines(out), c.lines, (size_t)c.line_count * sizeof(win_ocr_line_rec_t));
+            if (c.char_count) {
+                memcpy((void *)win_ocr_layout_spans(out), c.spans, (size_t)c.char_count * sizeof(win_ocr_char_span_t));
+                memcpy((void *)win_ocr_layout_chars(out), c.chars, (size_t)c.char_count * sizeof(WCHAR));
+            }
+            ((WCHAR *)win_ocr_layout_chars(out))[c.char_count] = 0;
+            job->layout = out;
+            job->length = total;
+            hr = c.line_count ? S_OK : S_FALSE;
+        }
+    }
+    free(c.lines);
+    free(c.spans);
+    free(c.chars);
+    return hr;
+}
+
 /* The inference runtime retains a large heap after the last session exits.
  * Run it in a short-lived copy of this EXE. One unnamed mapping holds the
- * pixels and, on success, the UTF-8 result. No image is written to disk. */
+ * pixels and, on success, the UTF-8 text or binary layout result. No image is written to disk. */
+enum { OCR_FLAG_TABLE = 1, OCR_FLAG_LAYOUT = 2 };
 typedef struct {
-    DWORD width, height, table, length;
+    DWORD width, height, flags, length;
 } exchange_t;
 
 static size_t exchange_size(int width, int height) {
     size_t bytes = (size_t)width * height * 4;
-    return max(bytes, 65536) + sizeof(exchange_t);
+    return max(bytes, 262144) + sizeof(exchange_t);
 }
 
 /* Keep the model warm for repeated selections, never on normal startup.
@@ -141,11 +231,28 @@ int win_ocr_child(const char *handle) {
         if (request && !w) break;
         if (w <= 0 || h <= 0 || (int64_t)w * h > (1 << 28) || exchange_size(w, h) > region.RegionSize)
             return 1;
-        win_ocr_job_t job = {.pixels = (uint32_t *)(info + 1), .width = w, .height = h, .table = !!info->table};
-        if (FAILED(offline_recognize(&job)) || job.length > region.RegionSize - sizeof(*info)) return 1;
-        if (job.length) memcpy(info + 1, job.text, job.length);
-        info->length = (DWORD)job.length;
-        free(job.text);
+        win_ocr_job_t job = {
+            .pixels = (uint32_t *)(info + 1), .width = w, .height = h,
+            .table = (info->flags & OCR_FLAG_TABLE) != 0,
+            .is_layout = (info->flags & OCR_FLAG_LAYOUT) != 0
+        };
+        if (job.is_layout) {
+            if (FAILED(offline_recognize_layout(&job)) || job.length > region.RegionSize - sizeof(*info)) {
+                free(job.layout);
+                return 1;
+            }
+            if (job.length) memcpy(info + 1, job.layout, job.length);
+            info->length = (DWORD)job.length;
+            free(job.layout);
+        } else {
+            if (FAILED(offline_recognize(&job)) || job.length > region.RegionSize - sizeof(*info)) {
+                free(job.text);
+                return 1;
+            }
+            if (job.length) memcpy(info + 1, job.text, job.length);
+            info->length = (DWORD)job.length;
+            free(job.text);
+        }
         if (result && !SetEvent(result)) return 1;
     } while (request);
     return 0;
@@ -167,6 +274,8 @@ static void release_worker(bool wait) {
 }
 
 void win_ocr_stop(void) {
+    free(queued_user.pixels);
+    queued_user = (queued_user_ocr_t){0};
     release_worker(true);
 }
 
@@ -210,6 +319,17 @@ static HRESULT run_offline(win_ocr_job_t *job) {
     const exchange_t *info = job->view;
     if (info->length > exchange_size(job->width, job->height) - sizeof(*info)) return E_FAIL;
     if (!info->length) return S_FALSE;
+    if (job->is_layout) {
+        if (info->length < sizeof(win_ocr_layout_t)) return E_FAIL;
+        const win_ocr_layout_t *hdr = (const win_ocr_layout_t *)(info + 1);
+        if (hdr->line_count > 4000 || hdr->char_count > 1000000u ||
+            win_ocr_layout_bytes(hdr->line_count, hdr->char_count) != info->length) return E_FAIL;
+        job->layout = malloc(info->length);
+        if (!job->layout) return E_OUTOFMEMORY;
+        memcpy(job->layout, info + 1, info->length);
+        job->length = info->length;
+        return hdr->line_count ? S_OK : S_FALSE;
+    }
     job->text = malloc((size_t)info->length + 1);
     if (!job->text) return E_OUTOFMEMORY;
     job->length = info->length;
@@ -269,8 +389,26 @@ bool win_ocr_recognize_async(void *ctx,
                              snip_ocr_callback_t callback,
                              void *user_data) {
     win_context_t *win = (win_context_t *)ctx;
-    if (!win || !px || !callback || w <= 0 || h <= 0 || stride < w || win->ocr_job) return false;
+    if (!win || !px || !callback || w <= 0 || h <= 0 || stride < w) return false;
     if ((uint32_t)w > UINT32_MAX / 4 / (uint32_t)h) return false;
+    /* If a silent background pin layout job is in flight, queue this interactive
+     * user OCR request so it runs immediately once the worker finishes. */
+    if (win->ocr_job) {
+        if (!win->ocr_job->is_layout) return false;
+        size_t px_bytes = (size_t)w * (size_t)h * sizeof(uint32_t);
+        if (px_bytes > (1u << 30)) return false;
+        uint32_t *copy = malloc(px_bytes);
+        if (!copy) return false;
+        for (int32_t y = 0; y < h; y++)
+            memcpy(copy + (size_t)y * w, px + (size_t)y * stride, (size_t)w * 4);
+        free(queued_user.pixels);
+        queued_user = (queued_user_ocr_t){
+            .pending = true, .pixels = copy, .width = w, .height = h,
+            .callback = callback, .user_data = user_data
+        };
+        win_notice_anchor();
+        return true;
+    }
     win_ocr_job_t *job = (win_ocr_job_t *)calloc(1, sizeof(*job));
     if (!job) return false;
     job->daemon = win->daemon_hwnd;
@@ -290,7 +428,7 @@ bool win_ocr_recognize_async(void *ctx,
     }
     KillTimer(job->daemon, OCR_TIMER);
     if (reserve_worker(size)) {
-        *worker.info = (exchange_t){w, h, job->table, 0};
+        *worker.info = (exchange_t){(DWORD)w, (DWORD)h, job->table ? OCR_FLAG_TABLE : 0u, 0};
         job->view = worker.info;
         job->pixels = (uint32_t *)(worker.info + 1);
         for (int32_t y = 0; y < h; y++) {
@@ -308,26 +446,81 @@ bool win_ocr_recognize_async(void *ctx,
     return false;
 }
 
+/* Silent background character-level layout OCR for floating pin windows. */
+bool win_ocr_layout_async(win_context_t *win,
+                          const uint32_t *px,
+                          int32_t w,
+                          int32_t h,
+                          int32_t stride,
+                          win_ocr_layout_callback_t callback,
+                          void *user_data) {
+    if (!win || !px || !callback || w <= 0 || h <= 0 || stride < w || win->ocr_job) return false;
+    if ((uint32_t)w > UINT32_MAX / 4 / (uint32_t)h) return false;
+    if (!worker.process && !win_ocr_packed() && !win_ocr_installed()) return false;
+    size_t size = exchange_size(w, h);
+    if (size > (1u << 30) + sizeof(exchange_t)) return false;
+    win_ocr_job_t *job = (win_ocr_job_t *)calloc(1, sizeof(*job));
+    if (!job) return false;
+    job->daemon = win->daemon_hwnd;
+    job->layout_cb = callback;
+    job->user_data = user_data;
+    job->width = w;
+    job->height = h;
+    job->is_layout = true;
+    KillTimer(job->daemon, OCR_TIMER);
+    if (reserve_worker(size)) {
+        *worker.info = (exchange_t){(DWORD)w, (DWORD)h, OCR_FLAG_LAYOUT, 0};
+        job->view = worker.info;
+        job->pixels = (uint32_t *)(worker.info + 1);
+        for (int32_t y = 0; y < h; y++) {
+            memcpy(job->pixels + (size_t)y * w, px + (size_t)y * stride, (size_t)w * 4);
+        }
+        if (TrySubmitThreadpoolCallback(ocr_worker, job, NULL)) {
+            win->ocr_job = job;
+            return true;
+        }
+    }
+    win_ocr_stop();
+    free(job);
+    return false;
+}
+
 /* Never treat an external window message as a pointer to a recognition result. */
 void win_ocr_complete(win_context_t *win) {
     win_ocr_job_t *job = win->ocr_job;
     if (!job || !InterlockedCompareExchange(&job->done, 0, 1)) return;
     win->ocr_job = NULL;
-    recognizing = false;
-    bool panel = snip_core_ocr_pending();
-    bool ok = SUCCEEDED(job->status) && job->length != 0;
-    KillTimer(job->daemon, OCR_HINT);
-    win_notice(NULL, 0);
     if (FAILED(job->status)) win_ocr_stop();
     else if (!SetTimer(job->daemon, OCR_TIMER, OCR_IDLE, ocr_timer)) win_ocr_stop();
-    win->ocr_delivering = true;
-    job->callback(ok ? job->text : "", job->length, ok, job->user_data);
-    win->ocr_delivering = false;
-    if (!ok && (!panel || FAILED(job->status))) {
-        win_label_t text;
-        win_notice(win_label(text, FAILED(job->status) ? "OCR failed. Check the OCR files." :
-                                                         "No text was recognized."), 2200);
+    if (job->is_layout) {
+        bool ok = SUCCEEDED(job->status) && job->layout != NULL;
+        win_ocr_layout_t *layout = ok ? job->layout : NULL;
+        if (!ok) free(job->layout);
+        job->layout_cb(layout, ok, job->user_data);
+    } else {
+        recognizing = false;
+        bool panel = snip_core_ocr_pending();
+        bool ok = SUCCEEDED(job->status) && job->length != 0;
+        KillTimer(job->daemon, OCR_HINT);
+        win_notice(NULL, 0);
+        win->ocr_delivering = true;
+        job->callback(ok ? job->text : "", job->length, ok, job->user_data);
+        win->ocr_delivering = false;
+        if (!ok && (!panel || FAILED(job->status))) {
+            win_label_t text;
+            win_notice(win_label(text, FAILED(job->status) ? "OCR failed. Check the OCR files." :
+                                                             "No text was recognized."), 2200);
+        }
+        free(job->text);
     }
-    free(job->text);
     free(job);
+    if (queued_user.pending) {
+        queued_user_ocr_t q = queued_user;
+        queued_user = (queued_user_ocr_t){0};
+        bool started = win_ocr_recognize_async(win, q.pixels, q.width, q.height, q.width, q.callback, q.user_data);
+        free(q.pixels);
+        if (!started && q.callback) q.callback("", 0, false, q.user_data);
+        return;
+    }
+    win_pin_ocr_pump(win);
 }

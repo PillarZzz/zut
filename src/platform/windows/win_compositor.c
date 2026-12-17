@@ -12,7 +12,7 @@
 #include <string.h>
 #include <windowsx.h>
 
-static const wchar_t *OVERLAY_CLASS = L"sniplite_next.overlay";
+static const wchar_t *OVERLAY_CLASS = L"zut.overlay";
 static bool dialog_open;
 
 /* Encode (display_index, layer_kind) into an opaque handle. */
@@ -348,7 +348,7 @@ bool win_confirm_exit(void *ctx) {
     win_label_t text;
     const wchar_t *msg = win_label(text, "Leave this capture?");
     dialog_open = true;
-    int result = MessageBoxW(dialog_owner(ctx), msg, L"sniplite",
+    int result = MessageBoxW(dialog_owner(ctx), msg, L"zut",
                              MB_OKCANCEL | MB_ICONQUESTION | MB_TOPMOST | MB_SETFOREGROUND);
     dialog_open = false;
     return result == IDOK;
@@ -680,7 +680,7 @@ bool win_overlay_open(win_context_t *win) {
     if (live) {
         WNDCLASSW wc = {0};
         wc.hInstance = win->instance;
-        wc.lpszClassName = L"sniplite_next.picker";
+        wc.lpszClassName = L"zut.picker";
         wc.lpfnWndProc = picker_proc;
         if (!RegisterClassW(&wc) && GetLastError() != ERROR_CLASS_ALREADY_EXISTS) return false;
         win->picker_popup = CreateWindowExW(WS_EX_TOOLWINDOW | WS_EX_TOPMOST | WS_EX_NOACTIVATE |
@@ -693,7 +693,7 @@ bool win_overlay_open(win_context_t *win) {
         HWND hwnd = CreateWindowExW(
             WS_EX_TOPMOST | WS_EX_TOOLWINDOW | (live || slot->editor_dib ? WS_EX_LAYERED : 0),
             OVERLAY_CLASS,
-            L"sniplite",
+            L"zut",
             WS_POPUP,
             slot->monitor_rect.left,
             slot->monitor_rect.top,
